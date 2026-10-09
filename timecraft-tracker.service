@@ -1,0 +1,26 @@
+[Unit]
+Description=TimeCraft Wayland session collector (unprivileged)
+Documentation=https://github.com/family-timecraft/timecraft-wayland-tracker
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+Environment=TRACKER_DB_PATH=%h/.local/share/timecraft-tracker/usage.db
+Environment=TRACKER_LOG_PATH=%h/.local/share/timecraft-tracker/tracker.log
+Environment=TRACKER_POLL_INTERVAL=2
+Environment=TRACKER_HEARTBEAT_INTERVAL=0
+ExecStart=/usr/bin/python3 %h/.local/bin/wayland-usage-tracker.py
+Restart=always
+RestartSec=5
+# Unprivileged hardening: no new privileges, private /tmp, read-only /
+# access to only what the collector needs (/proc for exe/PID liveness).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/timecraft-tracker
+
+[Install]
+WantedBy=graphical-session.target

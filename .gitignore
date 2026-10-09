@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local data / logs (never commit live databases)
+*.db
+*.db-wal
+*.db-shm
+*.log
