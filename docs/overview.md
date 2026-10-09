@@ -8,9 +8,9 @@ reference prototype.
 
 ```mermaid
 flowchart LR
-  EXT["focused-window-dbus@local<br/>Get / GetVisibleWindows / FocusChanged"] -->|"D-Bus JSON (subscriber + 2s poll fallback)"| TRK["wayland-usage-tracker.py<br/>SessionCollector"]
-  TRK -->|"prepared insert_window_session()"| DB[("usage.db<br/>usage_log (WAL)")]
-  LCK["org.gnome.ScreenSaver<br/>+ org.freedesktop.login1"] -->|"ActiveChanged / PrepareForSleep"| TRK
+  EXT["extension<br/>Get / GetVisibleWindows"] -->|"D-Bus JSON"| TRK["tracker.py<br/>SessionCollector"]
+  TRK -->|"insert_window_session()"| DB[("usage.db (WAL)")]
+  LCK["ScreenSaver + login1"] -->|"lock / sleep signals"| TRK
 ```
 
 ## Session lifecycle

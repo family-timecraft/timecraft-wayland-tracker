@@ -17,7 +17,7 @@ writer multi-process WAL stress (zero `database is locked`), RSS probe,
 ## Debug
 
 ```bash
-./wayland-usage-tracker.py --dev                                    # foreground, stderr logs
+./wayland-usage-tracker.py --dev   # foreground, stderr logs
 gdbus call --session --dest org.gnome.Shell.Extensions.FocusedWindow \
   --object-path /org/gnome/Shell/Extensions/FocusedWindow \
   --method org.gnome.Shell.Extensions.FocusedWindow.Get
