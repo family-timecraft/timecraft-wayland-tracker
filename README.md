@@ -40,7 +40,3 @@ TRACKER_DB_PATH=~/.local/share/wayland-usage/usage.db systemctl --user restart t
 - [Overview](docs/overview.md) — architecture, session lifecycle, D-Bus contract
 - [Configuration](docs/configuration.md) — env vars, CLI flags, resource budgets
 - [Workflows](docs/workflows.md) — testing, debugging, service management
-
-## License
-
-MIT — see [LICENSE](LICENSE).
