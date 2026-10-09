@@ -29,23 +29,8 @@ tracker = _load_tracker()
 from wayland_usage_tracker import SessionCollector
 
 
-@pytest.fixture()
-def db_path(tmp_path):
-    path = str(tmp_path / "usage.db")
-    tracker.init_db(path)
-    return path
-
-
-@pytest.fixture()
-def conn(db_path):
-    connection = tracker.open_db(db_path)
-    yield connection
-    connection.close()
-
-
-@pytest.fixture()
-def collector(conn):
-    return SessionCollector(conn, username="tester")
+# Fixtures db_path/conn/collector live in conftest.py (shared with
+# test_dbus_mock.py); do not redefine here.
 
 
 def open_rows(db_path):
