@@ -107,9 +107,9 @@ WHERE id = ? AND is_closed = 0
 
 APPEND_FOCUS_EVENT_SQL = """
 INSERT INTO focus_events
-(usage_log_id, app_name, monitor_id, monitor_connector, monitor_key,
+(usage_log_id, app_name, window_id, monitor_id, monitor_connector, monitor_key,
  kind, focus_time)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 # Event kinds. Only segments starting at KIND_FOCUS count toward attention.
@@ -186,6 +186,7 @@ def init_db(db_path: str | None = None) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 usage_log_id INTEGER REFERENCES usage_log(id) ON DELETE CASCADE,
                 app_name TEXT,
+                window_id INTEGER,
                 monitor_id INTEGER,
                 monitor_connector TEXT,
                 monitor_key TEXT NOT NULL,
@@ -194,6 +195,11 @@ def init_db(db_path: str | None = None) -> None:
             )
             """
         )
+        try:
+            # Fresh-model databases created before per-window focus splitting.
+            conn.execute("ALTER TABLE focus_events ADD COLUMN window_id INTEGER")
+        except sqlite3.OperationalError:
+            pass  # column already exists
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_start ON usage_log(start_time)"
         )
@@ -292,17 +298,20 @@ def append_focus_event(
     monitor_key: str,
     kind: str,
     focus_time: int,
+    window_id: int | None = None,
 ) -> int:
     """Append one focus/gap event (attention clock); return row id.
 
     Writers only append; durations are derived by readers. Gap markers pass
     ``usage_log_id=None`` and ``app_name=None`` and are never tagged.
+    ``window_id`` splits focus between same-title windows of one process.
     """
     cur = conn.execute(
         APPEND_FOCUS_EVENT_SQL,
         (
             usage_log_id,
             app_name,
+            window_id,
             monitor_id,
             monitor_connector,
             monitor_key,
@@ -447,10 +456,11 @@ def get_current_active_window() -> tuple:
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
         data = json.loads(str(iface.Get()))
         if not data.get("focused"):
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
         app_id = data.get("app_id", "")
         title = data.get("title", "")
         pid = data.get("pid")
+        window_id = data.get("window_id")
         sandboxed_app_id = data.get("sandboxed_app_id")
         monitor_id = data.get("monitor_index", None)
         monitor_connector = data.get("monitor_connector", None)
@@ -467,11 +477,12 @@ def get_current_active_window() -> tuple:
             sandbox_type,
             monitor_id,
             monitor_connector,
+            window_id,
         )
     except Exception:
         if dbus is not None:
             logger.debug("DBus extension unavailable (transient)", exc_info=True)
-        return None, None, None, None, None, None, None
+        return None, None, None, None, None, None, None, None
 
 
 def get_visible_windows() -> list:
@@ -840,8 +851,15 @@ class SessionCollector:
         monitor_connector,
         now: int | None = None,
         proc_start_time: int = 0,
+        window_id: int | None = None,
     ) -> None:
-        """Account one poll sample for the focused window (or lack thereof)."""
+        """Account one poll sample for the focused window (or lack thereof).
+
+        A new focus event is appended whenever the focused window changes,
+        where sameness is ``(instance, title, window)``: same-title windows
+        of one process (e.g. several gnome-terminal windows under one
+        server pid) still split focus via ``window_id``.
+        """
         ts = int(now if now is not None else time.time())
         if app_id in IGNORE_APPS:
             app_id = None
@@ -864,12 +882,13 @@ class SessionCollector:
                 current
                 and current.get("instance_id") == inst["instance_id"]
                 and current.get("app_name") == app_name
+                and current.get("window_id") == window_id
                 and self._stream_is_open(key)
             ):
-                return  # same focus repoll: no new event
+                return  # same window repoll: no new event
             append_focus_event(
                 self.conn, inst["instance_id"], app_name, monitor_id,
-                monitor_connector, key, KIND_FOCUS, ts,
+                monitor_connector, key, KIND_FOCUS, ts, window_id,
             )
             self._mark_open(key, True)
             self._stream_monitors[key] = (monitor_id, monitor_connector)
@@ -877,6 +896,7 @@ class SessionCollector:
                 "instance_id": inst["instance_id"],
                 "app_id": app_id,
                 "app_name": app_name,
+                "window_id": window_id,
                 "pid": pid,
                 "executable_path": executable_path,
                 "sandbox_type": sandbox_type,
@@ -1171,11 +1191,12 @@ def main(argv: list[str] | None = None) -> int:
                     sample = get_current_active_window()
                 except Exception:
                     logger.exception("Error in polling loop (inner)")
-                    sample = (None,) * 7
-                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn = sample
+                    sample = (None,) * 8
+                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id = sample
                 now = int(time.time())
                 collector.observe(
-                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now
+                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
+                    window_id=window_id,
                 )
 
             if heartbeat_interval > 0:

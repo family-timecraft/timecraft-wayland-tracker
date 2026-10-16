@@ -126,9 +126,30 @@ def test_same_monitor_switch_appends_focus_events(collector, db_path):
     assert [e[4] for e in events] == [1000, 1005]
 
 
-def test_same_focus_repoll_appends_nothing(collector, db_path):
+def test_same_window_same_title_repoll_appends_nothing(collector, db_path):
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
+                      now=1000, window_id=11)
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
+                      now=1002, window_id=11)
+    assert len(open_events(db_path)) == 1
+
+
+def test_same_title_other_window_appends_event_same_instance(collector, db_path):
+    """Several same-title windows of one server pid: one instance, split focus."""
+    collector.observe("org.gnome.Terminal", "user@home: ~", 100, None, "native",
+                      0, "HDMI-1", now=1000, window_id=11)
+    collector.observe("org.gnome.Terminal", "user@home: ~", 100, None, "native",
+                      0, "HDMI-1", now=1005, window_id=22)
+    assert len(open_instances(db_path)) == 1
+    events = open_events(db_path)
+    assert len(events) == 2
+    assert collector.active_focus["id:0"]["window_id"] == 22
+
+
+def test_missing_window_id_merges_like_before(collector, db_path):
+    """Old extension sends no window_id: same-title windows merge (documented)."""
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
-    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1002)
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1005)
     assert len(open_events(db_path)) == 1
 
 
