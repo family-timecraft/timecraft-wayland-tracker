@@ -62,7 +62,7 @@ def get_env_path(var: str, default: str) -> str:
 DB_PATH = get_env_path("TRACKER_DB_PATH", DEFAULT_DB_PATH)
 LOG_FILE = get_env_path("TRACKER_LOG_PATH", DEFAULT_LOG_PATH)
 POLL_INTERVAL = int(os.environ.get("TRACKER_POLL_INTERVAL", "2"))
-HEARTBEAT_INTERVAL = int(os.environ.get("TRACKER_HEARTBEAT_INTERVAL", "0"))
+HEARTBEAT_INTERVAL = int(os.environ.get("TRACKER_HEARTBEAT_INTERVAL", "10"))
 SUSPEND_GAP_THRESHOLD = int(
     os.environ.get("TRACKER_SUSPEND_GAP_THRESHOLD", str(max(POLL_INTERVAL * 5, 30)))
 )
@@ -82,28 +82,61 @@ FOCUSED_IFACE = "org.gnome.Shell.Extensions.FocusedWindow"
 
 logger = logging.getLogger("timecraft-tracker")
 
-# Prepared statement for all Usage Session inserts (single write path).
-INSERT_WINDOW_SESSION_SQL = """
+# Prepared statements for the fresh model (no migrations; old DBs are discarded).
+# ``usage_log`` holds one row per process instance (runtime clock);
+# ``focus_events`` holds one append-only row per focus change or gap marker
+# (attention clock). Focus duration is derived, never stored.
+INSERT_INSTANCE_SQL = """
 INSERT INTO usage_log
-(app_id, app_name, start_time, executable_path, sandbox_type, pid, username,
- monitor_id, monitor_connector)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+(app_id, app_name, start_time, last_seen, executable_path, sandbox_type,
+ pid, proc_start_time, username, is_closed)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 """
 
-CLOSE_SESSION_SQL = """
+TOUCH_INSTANCE_SQL = """
 UPDATE usage_log
-SET end_time = ?
-WHERE app_id = ? AND start_time = ?
-  AND ((monitor_id = ?) OR (monitor_id IS NULL AND ? IS NULL))
-  AND ((monitor_connector = ?) OR (monitor_connector IS NULL AND ? IS NULL))
-  AND end_time IS NULL
+SET last_seen = ?
+WHERE id = ? AND is_closed = 0
 """
+
+CLOSE_INSTANCE_SQL = """
+UPDATE usage_log
+SET last_seen = ?, is_closed = 1
+WHERE id = ? AND is_closed = 0
+"""
+
+APPEND_FOCUS_EVENT_SQL = """
+INSERT INTO focus_events
+(usage_log_id, app_name, monitor_id, monitor_connector, monitor_key,
+ kind, focus_time)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+"""
+
+# Event kinds. Only segments starting at KIND_FOCUS count toward attention.
+KIND_FOCUS = "focus"
+KIND_UNFOCUSED = "unfocused"
+KIND_LOCKED = "locked"
+KIND_UNLOCKED = "unlocked"
+KIND_SUSPENDED = "suspended"
+KIND_RESUMED = "resumed"
+KIND_SHUTDOWN = "shutdown"
+KIND_RECOVERY = "recovery"
+
+COUNTABLE_END_KINDS = frozenset(
+    {KIND_FOCUS, KIND_UNFOCUSED, KIND_LOCKED, KIND_SUSPENDED, KIND_SHUTDOWN}
+)
+
+GLOBAL_MONITOR_KEY = "global"
 
 
 # === Database ===
 
 def init_db(db_path: str | None = None) -> None:
-    """Create ``usage_log`` schema idempotently with WAL pragmas."""
+    """Create the fresh schema idempotently with WAL pragmas.
+
+    No migrations: databases written by the old focus-duration model are
+    discarded on switch-over; a fresh ``usage.db`` starts here.
+    """
     path = db_path or DB_PATH
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = open_db(path)
@@ -115,20 +148,49 @@ def init_db(db_path: str | None = None) -> None:
                 app_id TEXT NOT NULL,
                 app_name TEXT,
                 start_time INTEGER NOT NULL,
-                end_time INTEGER,
+                last_seen INTEGER NOT NULL,
                 executable_path TEXT,
-                sandbox_type TEXT,
+                sandbox_type TEXT DEFAULT 'unknown',
                 pid INTEGER,
-                username TEXT
+                proc_start_time INTEGER NOT NULL DEFAULT 0,
+                username TEXT,
+                is_closed INTEGER NOT NULL DEFAULT 0
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_start ON usage_log(start_time)")
-        for col, col_type in (("monitor_id", "INTEGER"), ("monitor_connector", "TEXT")):
-            try:
-                conn.execute(f"ALTER TABLE usage_log ADD COLUMN {col} {col_type}")
-            except sqlite3.OperationalError:
-                pass  # column already exists
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS focus_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usage_log_id INTEGER REFERENCES usage_log(id) ON DELETE CASCADE,
+                app_name TEXT,
+                monitor_id INTEGER,
+                monitor_connector TEXT,
+                monitor_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                focus_time INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_start ON usage_log(start_time)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_open_identity"
+            " ON usage_log(pid, proc_start_time) WHERE is_closed = 0"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_open_inst"
+            " ON usage_log(is_closed, pid)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_focus_stream"
+            " ON focus_events(monitor_key, focus_time, id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_focus_log"
+            " ON focus_events(usage_log_id, focus_time)"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -144,6 +206,41 @@ def open_db(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def insert_instance(
+    conn: sqlite3.Connection,
+    app_id: str,
+    app_name: str | None,
+    start_time: int,
+    executable_path: str | None,
+    sandbox_type: str | None,
+    pid: int | None,
+    proc_start_time: int,
+    username: str,
+) -> int:
+    """Insert one application instance (runtime clock); return row id.
+
+    ``start_time`` and ``last_seen`` are initialized equal; ``last_seen``
+    advances only on positive liveness proof. Old DBs are not migrated.
+    """
+    cur = conn.execute(
+        INSERT_INSTANCE_SQL,
+        (
+            app_id,
+            app_name,
+            int(start_time),
+            int(start_time),
+            executable_path,
+            sandbox_type or "unknown",
+            pid,
+            int(proc_start_time),
+            username,
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+# Backward-compatible alias for the old single-table writer name.
 def insert_window_session(
     conn: sqlite3.Connection,
     app_id: str,
@@ -153,26 +250,42 @@ def insert_window_session(
     sandbox_type: str | None,
     pid: int | None,
     username: str,
+    monitor_id: int | None = None,
+    monitor_connector: str | None = None,
+    proc_start_time: int = 0,
+) -> int:
+    """Legacy-named wrapper; inserts an instance (monitor args are ignored)."""
+    return insert_instance(
+        conn, app_id, app_name, start_time, executable_path, sandbox_type,
+        pid, proc_start_time, username,
+    )
+
+
+def append_focus_event(
+    conn: sqlite3.Connection,
+    usage_log_id: int | None,
+    app_name: str | None,
     monitor_id: int | None,
     monitor_connector: str | None,
+    monitor_key: str,
+    kind: str,
+    focus_time: int,
 ) -> int:
-    """Insert one Usage Session via the prepared statement; return row id.
+    """Append one focus/gap event (attention clock); return row id.
 
-    The statement text is fixed (``INSERT_WINDOW_SESSION_SQL``) so SQLite can
-    reuse the prepared query plan across the hot poll loop.
+    Writers only append; durations are derived by readers. Gap markers pass
+    ``usage_log_id=None`` and ``app_name=None`` and are never tagged.
     """
     cur = conn.execute(
-        INSERT_WINDOW_SESSION_SQL,
+        APPEND_FOCUS_EVENT_SQL,
         (
-            app_id,
+            usage_log_id,
             app_name,
-            int(start_time),
-            executable_path,
-            sandbox_type,
-            pid,
-            username,
             monitor_id,
             monitor_connector,
+            monitor_key,
+            kind,
+            int(focus_time),
         ),
     )
     conn.commit()
@@ -190,10 +303,41 @@ def get_executable_path(pid: int | None) -> str | None:
         return None
 
 
-def is_pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return True
-    return os.path.exists(f"/proc/{pid}")
+def get_proc_start_time(pid: int | None) -> int:
+    """Kernel process starttime (``/proc/<pid>/stat`` field 22) for identity.
+
+    Paired with the numeric pid it survives pid recycling: a reused pid gets
+    a different starttime and therefore a different instance. Returns 0 when
+    the process cannot be inspected.
+    """
+    try:
+        if not pid:
+            return 0
+        with open(f"/proc/{pid}/stat", "r") as handle:
+            fields = handle.read().rsplit(")", 1)[-1].split()
+        # Field 22 overall == index 20 after the comm field.
+        return int(fields[20])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def is_pid_alive(
+    pid: int | None,
+    expected_exe: str | None = None,
+    expected_start: int = 0,
+) -> bool:
+    """True only on positive identity proof; unknown pids never count alive."""
+    if not pid or pid <= 0:
+        return False
+    if not os.path.exists(f"/proc/{pid}"):
+        return False
+    if expected_exe:
+        if get_executable_path(pid) != expected_exe:
+            return False
+    if expected_start:
+        if get_proc_start_time(pid) != expected_start:
+            return False
+    return True
 
 
 def determine_sandbox_type(
@@ -211,7 +355,10 @@ def determine_sandbox_type(
             return "flatpak"
         elif "wine" in executable_path.lower() or ".exe" in executable_path.lower():
             return "wine"
-    return "native"
+        return "native"
+    # Executable resolution failed: unknown, never native. A row with an
+    # empty path and "native" would mislabel a read failure as native.
+    return "unknown"
 
 
 # === D-Bus access (poll path; each failure returns a sentinel, never raises) ===
@@ -316,6 +463,26 @@ def get_visible_windows() -> list:
     except Exception:
         logger.debug("get_visible_windows failed", exc_info=True)
         return []
+
+
+def get_all_windows() -> list:
+    """Return all open windows for the startup snapshot.
+
+    Uses the extension ``GetAllWindows`` method when present (covers
+    minimized, hidden, and other-workspace windows); falls back to
+    :func:`get_visible_windows` with visible-only coverage.
+    """
+    try:
+        bus = _session_bus()
+        proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
+        iface = dbus.Interface(proxy, FOCUSED_IFACE)
+        data = json.loads(str(iface.GetAllWindows()))
+        if not isinstance(data, list):
+            return []
+        return data
+    except Exception as e:
+        logger.debug("GetAllWindows unavailable (%s); visible-only fallback", e)
+        return get_visible_windows()
 
 
 # === Subscriber (signal) path ===
@@ -439,7 +606,7 @@ def monitor_key(monitor_id: int | None, monitor_connector: str | None) -> str:
 
 def build_session_data(
     app_id, app_name, start_time, pid, executable_path, sandbox_type,
-    monitor_id, monitor_connector,
+    monitor_id, monitor_connector, instance_id=None, proc_start_time=0,
 ) -> dict:
     return {
         "app_id": app_id,
@@ -450,32 +617,84 @@ def build_session_data(
         "sandbox_type": sandbox_type,
         "monitor_id": monitor_id,
         "monitor_connector": monitor_connector,
+        "instance_id": instance_id,
+        "proc_start_time": proc_start_time,
     }
 
 
-def close_session(conn, session: dict, now: int, reason: str) -> None:
-    conn.execute(
-        CLOSE_SESSION_SQL,
-        (
-            int(now),
-            session["app_id"],
-            session["start_time"],
-            session["monitor_id"],
-            session["monitor_id"],
-            session["monitor_connector"],
-            session["monitor_connector"],
-        ),
+def ensure_instance(
+    conn,
+    app_id,
+    app_name,
+    pid,
+    executable_path,
+    sandbox_type,
+    proc_start_time,
+    now: int,
+    username: str | None = None,
+) -> dict:
+    """Return the open instance for ``(pid, proc_start_time)`` or insert one.
+
+    Recycled numeric pids carry a different kernel starttime and therefore
+    resolve to a different instance row.
+    """
+    row = conn.execute(
+        "SELECT id, app_id, app_name, start_time, executable_path,"
+        " sandbox_type, pid, proc_start_time FROM usage_log"
+        " WHERE pid = ? AND proc_start_time = ? AND is_closed = 0",
+        (pid, int(proc_start_time)),
+    ).fetchone()
+    if row is not None:
+        return {
+            "instance_id": int(row[0]),
+            "app_id": row[1],
+            "app_name": row[2],
+            "start_time": int(row[3]),
+            "executable_path": row[4],
+            "sandbox_type": row[5],
+            "pid": row[6],
+            "proc_start_time": int(row[7]),
+        }
+    instance_id = insert_instance(
+        conn, app_id, app_name, int(now), executable_path, sandbox_type,
+        pid, int(proc_start_time), username or CURRENT_USER,
     )
-    conn.commit()
     logger.info(
-        "Closed [%s]: %s (%s) duration %s s monitor=%s(%s)",
-        reason,
-        session["app_id"],
-        session["app_name"],
-        int(now) - int(session["start_time"]),
-        session["monitor_connector"],
-        session["monitor_id"],
+        "Instance started: %s (%s) [PID: %s, sandbox: %s]",
+        app_id, app_name, pid, sandbox_type,
     )
+    return {
+        "instance_id": int(instance_id),
+        "app_id": app_id,
+        "app_name": app_name,
+        "start_time": int(now),
+        "executable_path": executable_path,
+        "sandbox_type": sandbox_type,
+        "pid": pid,
+        "proc_start_time": int(proc_start_time),
+    }
+
+
+def touch_instance(conn, instance_id: int, now: int) -> None:
+    """Advance ``last_seen``; repeatable, never blocks the final close."""
+    conn.execute(TOUCH_INSTANCE_SQL, (int(now), int(instance_id)))
+    conn.commit()
+
+
+def close_instance(conn, instance_id: int, now: int, reason: str) -> None:
+    """Mark an instance closed with its final ``last_seen``."""
+    cur = conn.execute(CLOSE_INSTANCE_SQL, (int(now), int(instance_id)))
+    conn.commit()
+    if cur.rowcount:
+        logger.info("Instance closed [%s]: id=%s at %s", reason, instance_id, now)
+
+
+def close_session(conn, session: dict, now: int, reason: str) -> None:
+    """Legacy-named close: closes the wrapped instance (focus needs no close)."""
+    instance_id = session.get("instance_id")
+    if instance_id is None:
+        return
+    close_instance(conn, int(instance_id), int(now), reason)
 
 
 def insert_session(
@@ -489,52 +708,36 @@ def insert_session(
     monitor_connector,
     now: int,
     username: str | None = None,
+    proc_start_time: int = 0,
 ) -> dict:
-    insert_window_session(
-        conn,
-        app_id,
-        app_name,
-        int(now),
-        executable_path,
-        sandbox_type,
-        pid,
-        username or CURRENT_USER,
-        monitor_id,
-        monitor_connector,
+    """Legacy-named insert: ensures the instance and returns session data."""
+    if not proc_start_time and pid:
+        proc_start_time = get_proc_start_time(pid)
+    inst = ensure_instance(
+        conn, app_id, app_name, pid, executable_path, sandbox_type,
+        proc_start_time, int(now), username,
     )
     logger.info(
         "Started: %s (%s) [PID: %s, sandbox: %s, monitor: %s(%s)]",
-        app_id,
-        app_name,
-        pid,
-        sandbox_type,
-        monitor_connector,
-        monitor_id,
+        app_id, app_name, pid, sandbox_type, monitor_connector, monitor_id,
     )
     return build_session_data(
         app_id, app_name, now, pid, executable_path, sandbox_type,
         monitor_id, monitor_connector,
+        instance_id=inst["instance_id"], proc_start_time=inst["proc_start_time"],
     )
 
 
 def heartbeat_session(conn, session: dict, now: float) -> None:
-    conn.execute(
-        CLOSE_SESSION_SQL,
-        (
-            int(now),
-            session["app_id"],
-            session["start_time"],
-            session["monitor_id"],
-            session["monitor_id"],
-            session["monitor_connector"],
-            session["monitor_connector"],
-        ),
-    )
+    """Legacy-named heartbeat: advances instance ``last_seen`` (repeatable)."""
+    instance_id = session.get("instance_id")
+    if instance_id is None:
+        return
+    touch_instance(conn, int(instance_id), int(now))
 
 
 def close_all_sessions(conn, active_sessions: dict, reason: str, now: int | None = None) -> None:
-    if not active_sessions:
-        return
+    """Legacy-named helper; callers migrate to gap markers + reap."""
     ts = int(now if now is not None else time.time())
     for key in list(active_sessions.keys()):
         close_session(conn, active_sessions[key], ts, reason)
@@ -542,13 +745,64 @@ def close_all_sessions(conn, active_sessions: dict, reason: str, now: int | None
 
 
 class SessionCollector:
-    """In-memory Active Session mirror: at most one session per Monitor Key."""
+    """Focus + instance collector: one focus entry per monitor stream.
+
+    ``active_focus`` mirrors the open tip of each monitor stream:
+    ``key -> {instance_id, app_id, app_name}``. Writers only append to
+    ``focus_events``; attention is derived by readers. ``active_sessions``
+    is kept as an alias for the focus map.
+    """
 
     def __init__(self, conn: sqlite3.Connection, username: str | None = None) -> None:
         self.conn = conn
         self.username = username or CURRENT_USER
-        self.active_sessions: dict[str, dict] = {}
+        self.active_focus: dict[str, dict] = {}
         self.screen_locked = False
+        self._open: dict[str, bool] = {}
+        self._stream_monitors: dict[str, tuple] = {}
+
+    @property
+    def active_sessions(self) -> dict[str, dict]:
+        return self.active_focus
+
+    @active_sessions.setter
+    def active_sessions(self, value: dict[str, dict]) -> None:
+        self.active_focus = value
+
+    # -- stream state ---------------------------------------------------
+    def _stream_is_open(self, key: str) -> bool:
+        if key in self._open:
+            return self._open[key]
+        row = self.conn.execute(
+            "SELECT kind FROM focus_events WHERE monitor_key = ?"
+            " ORDER BY focus_time DESC, id DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        is_open = row is not None and row[0] == KIND_FOCUS
+        self._open[key] = is_open
+        return is_open
+
+    def _mark_open(self, key: str, is_open: bool) -> None:
+        self._open[key] = is_open
+
+    def _append_marker(self, key: str, kind: str, ts: int,
+                       monitor_id=None, monitor_connector=None) -> None:
+        append_focus_event(
+            self.conn, None, None, monitor_id, monitor_connector,
+            key, kind, ts,
+        )
+        self._mark_open(key, False)
+
+    def _append_global(self, kind: str, ts: int) -> None:
+        append_focus_event(
+            self.conn, None, None, None, None, GLOBAL_MONITOR_KEY, kind, ts,
+        )
+
+    def _close_stream(self, key: str, kind: str, ts: int) -> None:
+        if self._stream_is_open(key):
+            mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
+            self._append_marker(key, kind, ts, mon_id, mon_conn)
+        self.active_focus.pop(key, None)
 
     # -- poll iteration -------------------------------------------------
     def observe(
@@ -561,6 +815,7 @@ class SessionCollector:
         monitor_id,
         monitor_connector,
         now: int | None = None,
+        proc_start_time: int = 0,
     ) -> None:
         """Account one poll sample for the focused window (or lack thereof)."""
         ts = int(now if now is not None else time.time())
@@ -569,31 +824,53 @@ class SessionCollector:
             app_name = None
         if self.screen_locked:
             return
+        monitor_id = normalize_monitor_id(monitor_id)
+        monitor_connector = normalize_monitor_connector(monitor_connector)
         if app_id:
-            monitor_id = normalize_monitor_id(monitor_id)
-            monitor_connector = normalize_monitor_connector(monitor_connector)
             key = monitor_key(monitor_id, monitor_connector)
-            current = self.active_sessions.get(key)
-            if current and current["app_id"] == app_id and current["app_name"] == app_name:
-                current["pid"] = pid
-                current["executable_path"] = executable_path
-                current["sandbox_type"] = sandbox_type
-            else:
-                if current:
-                    close_session(self.conn, current, ts, "same-monitor-focus-switch")
-                self.active_sessions[key] = insert_session(
-                    self.conn, app_id, app_name, pid, executable_path, sandbox_type,
-                    monitor_id, monitor_connector, ts, self.username,
-                )
+            if not proc_start_time and pid:
+                proc_start_time = get_proc_start_time(pid)
+            inst = ensure_instance(
+                self.conn, app_id, app_name, pid, executable_path,
+                sandbox_type, proc_start_time, ts, self.username,
+            )
+            touch_instance(self.conn, inst["instance_id"], ts)
+            current = self.active_focus.get(key)
+            if (
+                current
+                and current.get("instance_id") == inst["instance_id"]
+                and current.get("app_name") == app_name
+                and self._stream_is_open(key)
+            ):
+                return  # same focus repoll: no new event
+            append_focus_event(
+                self.conn, inst["instance_id"], app_name, monitor_id,
+                monitor_connector, key, KIND_FOCUS, ts,
+            )
+            self._mark_open(key, True)
+            self._stream_monitors[key] = (monitor_id, monitor_connector)
+            self.active_focus[key] = {
+                "instance_id": inst["instance_id"],
+                "app_id": app_id,
+                "app_name": app_name,
+                "pid": pid,
+                "executable_path": executable_path,
+                "sandbox_type": sandbox_type,
+                "monitor_id": monitor_id,
+                "monitor_connector": monitor_connector,
+                "start_time": ts,
+            }
+            logger.info(
+                "Focus: %s (%s) [instance %s, monitor %s]",
+                app_id, app_name, inst["instance_id"], key,
+            )
         else:
-            monitor_id = normalize_monitor_id(monitor_id)
-            monitor_connector = normalize_monitor_connector(monitor_connector)
-            key = monitor_key(monitor_id, monitor_connector)
-            if key in self.active_sessions and (monitor_id is not None or monitor_connector):
-                close_session(self.conn, self.active_sessions[key], ts, "focus-lost-on-monitor")
-                del self.active_sessions[key]
-            elif monitor_id is None and monitor_connector is None:
-                close_all_sessions(self.conn, self.active_sessions, "focus-lost", ts)
+            if monitor_id is not None or monitor_connector:
+                key = monitor_key(monitor_id, monitor_connector)
+                self._close_stream(key, KIND_UNFOCUSED, ts)
+            else:
+                for key in list(self.active_focus.keys()):
+                    self._close_stream(key, KIND_UNFOCUSED, ts)
 
     def on_lock_changed(self, locked: bool, now: int | None = None) -> None:
         ts = int(now if now is not None else time.time())
@@ -601,101 +878,159 @@ class SessionCollector:
             return
         self.screen_locked = locked
         if locked:
-            logger.info("Screen locked — pausing tracking (%d active)", len(self.active_sessions))
-            close_all_sessions(self.conn, self.active_sessions, "screen-locked", ts)
+            logger.info("Screen locked — bounding focus (%d streams)", len(self.active_focus))
+            for key in list(self.active_focus.keys()):
+                self._close_stream(key, KIND_LOCKED, ts)
+            self._append_global(KIND_LOCKED, ts)
+        else:
+            self._append_global(KIND_UNLOCKED, ts)
 
     def on_sleep(self, sleeping: bool, now: int | None = None) -> None:
-        """login1 PrepareForSleep: True closes all; False (resume) just wakes."""
+        """login1 PrepareForSleep: True bounds streams; False ends the gap."""
+        ts = int(now if now is not None else time.time())
         if sleeping:
-            logger.warning("Sleep signal — closing sessions (suspend-resume)")
-            close_all_sessions(
-                self.conn, self.active_sessions, "suspend-resume",
-                now if now is not None else time.time(),
-            )
+            logger.warning("Sleep signal — bounding focus streams")
+            for key in list(self.active_focus.keys()):
+                self._close_stream(key, KIND_SUSPENDED, ts)
+            self._append_global(KIND_SUSPENDED, ts)
+        else:
+            self._append_global(KIND_RESUMED, ts)
 
     def check_suspend_gap(
         self, last_loop_ts: float, now_ts: float, threshold: int
     ) -> bool:
-        """Close stale sessions when the wall-clock gap implies suspend."""
+        """Bound tails when the wall-clock gap implies suspend."""
         if now_ts - last_loop_ts > threshold:
             logger.warning(
-                "Suspend gap %.1fs > %ds; closing stale sessions",
+                "Suspend gap %.1fs > %ds; bounding focus streams",
                 now_ts - last_loop_ts, threshold,
             )
-            close_all_sessions(
-                self.conn, self.active_sessions, "suspend-resume", int(now_ts)
-            )
+            ts = int(now_ts)
+            for key in list(self.active_focus.keys()):
+                self._close_stream(key, KIND_SUSPENDED, ts)
+            self._append_global(KIND_SUSPENDED, ts)
             return True
         return False
 
-    def reap_dead_pids(self, focused_key: str | None, now: int | None = None) -> None:
-        if len(self.active_sessions) <= 1:
-            return
+    def on_resume_after_gap(self, now: int | None = None) -> None:
+        """End a suspend gap so downtime stays out of attention and screen time."""
         ts = int(now if now is not None else time.time())
-        dead = [
-            k for k, s in self.active_sessions.items()
-            if k != focused_key and not is_pid_alive(s.get("pid"))
-        ]
-        for k in dead:
-            close_session(self.conn, self.active_sessions[k], ts, "pid-dead")
-            del self.active_sessions[k]
+        self._append_global(KIND_RESUMED, ts)
+        for key in list(self._open.keys()):
+            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
+                self._append_marker(key, KIND_RECOVERY, ts, *self._stream_monitors.get(key, (None, None)))
+
+    def reap_dead_pids(self, focused_key: str | None = None, now: int | None = None) -> None:
+        """Close open instances whose process identity no longer verifies."""
+        ts = int(now if now is not None else time.time())
+        rows = self.conn.execute(
+            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
+            " WHERE is_closed = 0"
+        ).fetchall()
+        for instance_id, pid, exe, start in rows:
+            if is_pid_alive(pid, exe, int(start or 0)):
+                continue
+            close_instance(self.conn, int(instance_id), ts, "pid-dead")
+            for key, cur in list(self.active_focus.items()):
+                if cur.get("instance_id") == instance_id and key != focused_key:
+                    self.active_focus.pop(key, None)
+                    self._mark_open(key, False)
+
+    def reap_dead_instances(self, now: int | None = None) -> int:
+        """Close all unverifiable open instances; return closed count."""
+        ts = int(now if now is not None else time.time())
+        rows = self.conn.execute(
+            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
+            " WHERE is_closed = 0"
+        ).fetchall()
+        closed = 0
+        for instance_id, pid, exe, start in rows:
+            if is_pid_alive(pid, exe, int(start or 0)):
+                continue
+            close_instance(self.conn, int(instance_id), ts, "pid-dead")
+            closed += 1
+        return closed
 
     def heartbeat(self, now: float) -> None:
-        for session in self.active_sessions.values():
-            heartbeat_session(self.conn, session, now)
+        """Advance ``last_seen`` for all verified-alive open instances."""
+        ts = int(now)
+        rows = self.conn.execute(
+            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
+            " WHERE is_closed = 0"
+        ).fetchall()
+        for instance_id, pid, exe, start in rows:
+            if is_pid_alive(pid, exe, int(start or 0)):
+                self.conn.execute(TOUCH_INSTANCE_SQL, (ts, int(instance_id)))
         self.conn.commit()
+
+    def snapshot_open_windows(self, now: int | None = None) -> dict:
+        """Record all currently open windows as instances (no focus invented).
+
+        Idempotent: re-running upserts by ``(pid, proc_start_time)`` and
+        creates no duplicates. Appends one ``recovery`` marker per monitor
+        stream left open (e.g. after a crash) so downtime stays unbilled.
+        """
+        ts = int(now if now is not None else time.time())
+        windows = get_all_windows()
+        if not windows:
+            logger.info("Snapshot: no windows returned")
+            return {"instances": 0, "recovered": 0}
+        # Reconcile first: processes from a previous boot (or exited while the
+        # tracker was down) fail identity proof and are marked closed, so the
+        # upsert below cannot attach new windows to stale rows.
+        self.reap_dead_instances(ts)
+        instances = 0
+        for item in windows:
+            app_id = str(item.get("app_id", "") or "").strip()
+            if app_id in IGNORE_APPS:
+                continue
+            pid = item.get("pid")
+            if not pid:
+                continue
+            start = get_proc_start_time(pid) or 0
+            exists = self.conn.execute(
+                "SELECT id FROM usage_log WHERE pid = ? AND proc_start_time = ?",
+                (pid, start),
+            ).fetchone()
+            if exists is not None:
+                continue
+            app_name = str(item.get("title", "") or "")
+            exe = get_executable_path(pid)
+            sandbox = determine_sandbox_type(exe, item.get("sandboxed_app_id"))
+            ensure_instance(
+                self.conn, app_id, app_name, pid, exe, sandbox,
+                start, ts, self.username,
+            )
+            instances += 1
+        recovered = 0
+        for row in self.conn.execute(
+            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
+        ).fetchall():
+            key = row[0]
+            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
+                mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
+                self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
+                recovered += 1
+        logger.info("Snapshot: instances=%s recovered_streams=%s", instances, recovered)
+        return {"instances": instances, "recovered": recovered}
 
 
 def recover_visible_sessions(conn, active_sessions: dict, username: str | None = None) -> None:
-    """Reconcile memory + DB against the extension visible-windows snapshot."""
-    windows = get_visible_windows()
-    if not windows:
-        logger.info("Recovery: no visible windows returned")
-        return
-    now = int(time.time())
-    user = username or CURRENT_USER
-    visible_by_monitor: dict[str, dict] = {}
-    for item in windows:
-        app_id = str(item.get("app_id", "") or "").strip()
-        if app_id in IGNORE_APPS:
-            continue
-        monitor_id = normalize_monitor_id(item.get("monitor_index"))
-        monitor_connector = normalize_monitor_connector(item.get("monitor_connector"))
-        key = monitor_key(monitor_id, monitor_connector)
-        current_item = visible_by_monitor.get(key)
-        if current_item is None or bool(item.get("focused", False)):
-            visible_by_monitor[key] = item
-    inserted = resumed = closed = 0
+    """Startup reconciliation: snapshot open windows as instances (no focus invented).
+
+    Legacy-named wrapper around the snapshot path. ``active_sessions`` is the
+    collector focus map and is left untouched; open DB streams are bounded
+    with ``recovery`` markers inside the snapshot.
+    """
+    helper = SessionCollector(conn, username=username)
+    helper.snapshot_open_windows()
     for key in list(active_sessions.keys()):
-        if key not in visible_by_monitor:
-            close_session(conn, active_sessions[key], now, "recovery-not-visible")
-            del active_sessions[key]
-            closed += 1
-    for key, item in visible_by_monitor.items():
-        app_id = str(item.get("app_id", "") or "").strip()
-        app_name = str(item.get("title", "") or "")
-        pid = item.get("pid")
-        sandboxed_app_id = item.get("sandboxed_app_id")
-        monitor_id = normalize_monitor_id(item.get("monitor_index"))
-        monitor_connector = normalize_monitor_connector(item.get("monitor_connector"))
-        executable_path = get_executable_path(pid) if pid else None
-        sandbox_type = determine_sandbox_type(executable_path, sandboxed_app_id)
-        current = active_sessions.get(key)
-        if current and current["app_id"] == app_id and current["app_name"] == app_name:
-            resumed += 1
-            continue
-        if current:
-            close_session(conn, current, now, "recovery-window-changed")
-            closed += 1
-        active_sessions[key] = insert_session(
-            conn, app_id, app_name, pid, executable_path, sandbox_type,
-            monitor_id, monitor_connector, now, user,
-        )
-        inserted += 1
-    logger.info(
-        "Recovery summary: visible=%s active=%s inserted=%s resumed=%s closed=%s",
-        len(visible_by_monitor), len(active_sessions), inserted, resumed, closed,
-    )
+        active_sessions.pop(key, None)
+
+
+def snapshot_open_windows(conn, username: str | None = None, now: int | None = None) -> dict:
+    """Module-level startup snapshot (see ``SessionCollector.snapshot_open_windows``)."""
+    return SessionCollector(conn, username=username).snapshot_open_windows(now=now)
 
 
 # === CLI / main loop ===
@@ -739,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path = os.path.join(dev_dir, "usage.db")
         log_path = None
         poll_interval = args.poll_interval or 2
-        heartbeat_interval = args.heartbeat_interval if args.heartbeat_interval is not None else 0
+        heartbeat_interval = args.heartbeat_interval if args.heartbeat_interval is not None else 10
         no_wait = True
     else:
         db_path = args.db_path or DB_PATH
@@ -784,7 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
             on_sleep=lambda sleeping: collector.on_sleep(sleeping),
         )
 
-    recover_visible_sessions(conn, collector.active_sessions)
+    collector.snapshot_open_windows()
     last_heartbeat = time.time()
     last_loop_ts = time.time()
     logger.info(
@@ -796,7 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
             now_ts = time.time()
             if collector.check_suspend_gap(last_loop_ts, now_ts, suspend_threshold):
                 if not is_screen_locked():
-                    recover_visible_sessions(conn, collector.active_sessions)
+                    collector.on_resume_after_gap(now_ts)
+                    collector.snapshot_open_windows(now_ts)
                 last_heartbeat = now_ts
             last_loop_ts = now_ts
 
@@ -804,7 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
             if locked_now != collector.screen_locked:
                 collector.on_lock_changed(locked_now)
                 if not locked_now:
-                    recover_visible_sessions(conn, collector.active_sessions)
+                    collector.snapshot_open_windows()
 
             if not collector.screen_locked:
                 try:
@@ -817,19 +1153,12 @@ def main(argv: list[str] | None = None) -> int:
                 collector.observe(
                     app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now
                 )
-                if len(collector.active_sessions) > 1 and app_id:
-                    collector.reap_dead_pids(
-                        monitor_key(
-                            normalize_monitor_id(mon_id),
-                            normalize_monitor_connector(mon_conn),
-                        ),
-                        now,
-                    )
 
-            if heartbeat_interval > 0 and collector.active_sessions:
+            if heartbeat_interval > 0:
                 now = time.time()
                 if now - last_heartbeat >= heartbeat_interval:
                     collector.heartbeat(now)
+                    collector.reap_dead_instances(now)
                     last_heartbeat = now
 
             if stop.is_set():
@@ -841,7 +1170,12 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("Fatal error in main loop")
         raise
     finally:
-        close_all_sessions(conn, collector.active_sessions, "shutdown")
+        ts = int(time.time())
+        for key in list(collector.active_focus.keys()):
+            collector._close_stream(key, KIND_SHUTDOWN, ts)
+        append_focus_event(
+            conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
+        )
         conn.close()
         logger.info("Tracker stopped")
     return 0

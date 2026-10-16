@@ -57,6 +57,10 @@ class FakeProxy:
     def GetVisibleWindows(self):  # extension -> JSON list string
         return json.dumps(self._state["visible"])
 
+    def GetAllWindows(self):  # extension -> JSON list string (all open windows)
+        pending = self._state.get("all")
+        return json.dumps(pending if pending is not None else self._state["visible"])
+
     def GetActive(self):  # ScreenSaver.GetActive() -> bool
         return self._state["locked"]
 
@@ -91,6 +95,7 @@ def mock_bus(monkeypatch, tracker_module):
     state = {
         "focused": {"focused": False},
         "visible": [],
+        "all": None,
         "locked": False,
     }
     fake_bus = FakeBus(state)

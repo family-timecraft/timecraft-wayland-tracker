@@ -5,11 +5,22 @@ import sqlite3
 from tests.conftest import focus_payload
 
 
-def open_rows(db_path):
+def open_instances(db_path):
     conn = sqlite3.connect(db_path)
     try:
         return conn.execute(
-            "SELECT app_id, app_name, start_time, end_time FROM usage_log ORDER BY id"
+            "SELECT app_id, app_name, start_time, last_seen, is_closed"
+            " FROM usage_log ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def open_events(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT monitor_key, kind, focus_time FROM focus_events ORDER BY id"
         ).fetchall()
     finally:
         conn.close()
@@ -52,13 +63,23 @@ def test_get_visible_windows_parses(tracker_module, mock_bus):
     assert [w["app_id"] for w in windows] == ["app.A", "app.B"]
 
 
-def test_recover_visible_sessions_inserts(collector, db_path, tracker_module, mock_bus):
-    mock_bus["visible"] = [dict(focus_payload("app.A", "A"), focused=True)]
+def test_get_all_windows_falls_back_to_visible(tracker_module, mock_bus):
+    mock_bus["visible"] = [focus_payload("app.A", "A")]
+    mock_bus["all"] = None
+    windows = tracker_module.get_all_windows()
+    assert [w["app_id"] for w in windows] == ["app.A"]
+    mock_bus["all"] = [focus_payload("app.C", "C")]
+    windows = tracker_module.get_all_windows()
+    assert [w["app_id"] for w in windows] == ["app.C"]
+
+
+def test_snapshot_inserts_instances_no_focus(collector, db_path, tracker_module, mock_bus):
+    mock_bus["all"] = [dict(focus_payload("app.A", "A"), focused=True)]
     tracker_module.recover_visible_sessions(
         collector.conn, collector.active_sessions, username="tester"
     )
-    assert set(collector.active_sessions) == {"id:0"}
-    assert len(open_rows(db_path)) == 1
+    assert len(open_instances(db_path)) == 1
+    assert open_events(db_path) == []  # snapshot invents no focus
 
 
 def test_subscribe_focus_changed_registers(tracker_module, mock_bus, monkeypatch):

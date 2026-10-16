@@ -1,8 +1,12 @@
-"""Headless tests for the session collector daemon (no GNOME session needed).
+"""Headless tests for the instance + focus-event collector (no GNOME needed).
 
 All D-Bus access is bypassed: tests drive :class:`SessionCollector` directly
 with synthetic poll samples, plus real SQLite WAL files in ``tmp_path`` for
 the persistence and multi-process stress tests.
+
+Model: ``usage_log`` holds one row per process instance (runtime clock:
+``start_time``/``last_seen``/``is_closed``); ``focus_events`` holds one
+append-only row per focus change or gap marker (attention clock, derived).
 """
 
 import importlib.util
@@ -29,16 +33,27 @@ tracker = _load_tracker()
 from wayland_usage_tracker import SessionCollector
 
 
-# Fixtures db_path/conn/collector live in conftest.py (shared with
+# Fixtures db_path/conn/collector/mock_bus live in conftest.py (shared with
 # test_dbus_mock.py); do not redefine here.
 
 
-def open_rows(db_path):
+def open_instances(db_path):
     connection = sqlite3.connect(db_path)
     try:
         return connection.execute(
-            "SELECT app_id, app_name, start_time, end_time, monitor_id,"
-            " monitor_connector FROM usage_log ORDER BY id"
+            "SELECT app_id, app_name, start_time, last_seen, is_closed, pid"
+            " FROM usage_log ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+
+
+def open_events(db_path):
+    connection = sqlite3.connect(db_path)
+    try:
+        return connection.execute(
+            "SELECT usage_log_id, app_name, monitor_key, kind, focus_time"
+            " FROM focus_events ORDER BY id"
         ).fetchall()
     finally:
         connection.close()
@@ -51,75 +66,110 @@ def test_init_db_enables_wal_and_busy_timeout(db_path):
     try:
         journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
         busy_timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+        tables = {
+            r[0] for r in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
     finally:
         connection.close()
     assert journal_mode.lower() == "wal"
     assert busy_timeout == 5000
+    assert {"usage_log", "focus_events"} <= tables
 
 
-def test_insert_window_session_uses_prepared_statement(conn, db_path):
-    assert "INSERT INTO usage_log" in tracker.INSERT_WINDOW_SESSION_SQL
-    row_id = tracker.insert_window_session(
+def test_insert_instance_uses_prepared_statement(conn, db_path):
+    assert "INSERT INTO usage_log" in tracker.INSERT_INSTANCE_SQL
+    row_id = tracker.insert_instance(
         conn, "org.test.App", "Title", 1_700_000_000, "/usr/bin/app",
-        "native", 1234, "tester", 0, "HDMI-1",
+        "native", 1234, 999, "tester",
     )
     assert row_id == 1
-    rows = open_rows(db_path)
-    assert rows == [("org.test.App", "Title", 1_700_000_000, None, 0, "HDMI-1")]
+    rows = open_instances(db_path)
+    assert rows == [("org.test.App", "Title", 1_700_000_000, 1_700_000_000, 0, 1234)]
 
 
-def test_schema_has_monitor_columns(db_path):
+def test_schema_has_identity_and_stream_indexes(db_path):
     connection = sqlite3.connect(db_path)
     try:
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(usage_log)")
+        indexes = {
+            r[0]: r[1] for r in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index'"
+            ).fetchall()
         }
     finally:
         connection.close()
-    assert {"monitor_id", "monitor_connector"} <= columns
+    assert "idx_open_identity" in indexes
+    assert "idx_focus_stream" in indexes
 
 
-# --- accounting ---------------------------------------------------------
+def test_exe_read_failure_records_unknown(conn, db_path):
+    row_id = tracker.insert_instance(
+        conn, "org.test.App", "Title", 1000, None, None, 424242, 0, "tester",
+    )
+    assert row_id == 1
+    sandbox = tracker.determine_sandbox_type(None, None)
+    assert sandbox == "unknown"
 
-def test_same_monitor_switch_closes_previous(collector, db_path):
+
+# --- focus accounting --------------------------------------------------
+
+def test_same_monitor_switch_appends_focus_events(collector, db_path):
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
     collector.observe("app.B", "B", 101, None, "native", 0, "HDMI-1", now=1005)
-    assert set(collector.active_sessions) == {"id:0"}
-    assert collector.active_sessions["id:0"]["app_id"] == "app.B"
-    rows = open_rows(db_path)
-    assert len(rows) == 2
-    assert rows[0][0] == "app.A" and rows[0][3] == 1005  # closed with end_time
-    assert rows[1][0] == "app.B" and rows[1][3] is None  # still open
+    assert set(collector.active_focus) == {"id:0"}
+    assert collector.active_focus["id:0"]["app_id"] == "app.B"
+    assert len(open_instances(db_path)) == 2  # distinct pids -> distinct instances
+    events = open_events(db_path)
+    assert len(events) == 2
+    assert all(e[3] == "focus" for e in events)
+    assert [e[4] for e in events] == [1000, 1005]
+
+
+def test_same_focus_repoll_appends_nothing(collector, db_path):
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1002)
+    assert len(open_events(db_path)) == 1
+
+
+def test_title_drift_same_instance_appends_event(collector, db_path):
+    collector.observe("app.A", "Doc v1", 100, None, "native", 0, "HDMI-1", now=1000)
+    collector.observe("app.A", "Doc v2", 100, None, "native", 0, "HDMI-1", now=1005)
+    assert len(open_instances(db_path)) == 1  # same (pid, start) -> same instance
+    events = open_events(db_path)
+    assert len(events) == 2
+    assert [e[1] for e in events] == ["Doc v1", "Doc v2"]
+
+
+def test_pid_change_same_app_new_instance(collector, db_path):
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
+    collector.observe("app.A", "A", 101, None, "native", 0, "HDMI-1", now=1005)
+    assert len(open_instances(db_path)) == 2  # recycled/changed pid -> new instance
+    assert len(open_events(db_path)) == 2
 
 
 def test_rapid_switch_stress_zero_dropped(collector, db_path):
-    """500 rapid focus switches: every switch closes exactly one session."""
+    """500 rapid focus switches: every switch appends exactly one event."""
     apps = [f"app.{i % 7}" for i in range(500)]
     ts = 10_000
     for i, app in enumerate(apps):
         collector.observe(app, f"Title {app}", 200 + i, None, "native",
                           0, "HDMI-1", now=ts + i)
-    rows = open_rows(db_path)
-    assert len(rows) == 500
-    closed = [r for r in rows if r[3] is not None]
-    assert len(closed) == 499  # all but the currently open session
-    assert len(collector.active_sessions) == 1
-    # No overlapping open sessions on the same monitor.
-    starts = sorted(r[2] for r in rows)
+    assert len(open_events(db_path)) == 500
+    assert len(collector.active_focus) == 1
+    starts = sorted(e[4] for e in open_events(db_path))
     assert starts == list(range(10_000, 10_500))
 
 
-def test_multi_monitor_accumulator_keeps_inactive_open(collector, db_path):
+def test_multi_monitor_two_streams(collector, db_path):
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
     collector.observe("app.B", "B", 101, None, "native", 1, "DP-1", now=1001)
-    assert set(collector.active_sessions) == {"id:0", "id:1"}
-    # Focus switches on monitor 0; monitor 1 session stays open (inactive).
+    assert set(collector.active_focus) == {"id:0", "id:1"}
     collector.observe("app.C", "C", 102, None, "native", 0, "HDMI-1", now=1002)
-    assert set(collector.active_sessions) == {"id:0", "id:1"}
-    assert collector.active_sessions["id:1"]["app_id"] == "app.B"
-    rows = open_rows(db_path)
-    assert len(rows) == 3
-    assert rows[1][3] is None  # inactive session still open
+    assert set(collector.active_focus) == {"id:0", "id:1"}
+    assert collector.active_focus["id:1"]["app_id"] == "app.B"
+    keys = sorted(e[2] for e in open_events(db_path))
+    assert keys == ["id:0", "id:0", "id:1"]
 
 
 def test_unknown_monitor_key_fallback(collector):
@@ -131,65 +181,85 @@ def test_unknown_monitor_key_fallback(collector):
 def test_ignored_apps_never_logged(collector, db_path):
     for ignored in ("", "gnome-shell", "gjs", "org.gnome.Shell"):
         collector.observe(ignored, "x", 1, None, "native", 0, "HDMI-1", now=1000)
-    assert collector.active_sessions == {}
-    assert open_rows(db_path) == []
+    assert collector.active_focus == {}
+    assert open_instances(db_path) == []
+    assert open_events(db_path) == []
 
 
 # --- lock / sleep / suspend ---------------------------------------------
 
-def test_lock_closes_all_and_unlock_resumes(collector, db_path):
+def test_lock_bounds_stream_with_markers(collector, db_path):
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
-    collector.observe("app.B", "B", 101, None, "native", 1, "DP-1", now=1000)
     collector.on_lock_changed(True, now=1010)
-    assert collector.active_sessions == {}
-    rows = open_rows(db_path)
-    assert all(r[3] == 1010 for r in rows)
+    assert collector.active_focus == {}
+    kinds = [e[3] for e in open_events(db_path)]
+    assert kinds == ["focus", "locked", "locked"]  # stream + global
     # While locked, samples are ignored.
     collector.observe("app.C", "C", 102, None, "native", 0, "HDMI-1", now=1020)
-    assert collector.active_sessions == {}
-    assert len(open_rows(db_path)) == 2
+    assert collector.active_focus == {}
+    assert len(open_events(db_path)) == 3
     collector.on_lock_changed(False, now=1030)
+    assert "unlocked" in [e[3] for e in open_events(db_path)]
     collector.observe("app.C", "C", 102, None, "native", 0, "HDMI-1", now=1030)
-    assert set(collector.active_sessions) == {"id:0"}
+    assert set(collector.active_focus) == {"id:0"}
+    # Instance stays open across the lock (runtime clock untouched).
+    assert open_instances(db_path)[0][4] == 0
 
 
-def test_sleep_signal_closes_with_suspend_reason(collector, db_path):
+def test_sleep_signal_bounds_with_markers(collector, db_path):
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
     collector.on_sleep(True, now=1100)
-    assert collector.active_sessions == {}
-    rows = open_rows(db_path)
-    assert rows[0][3] == 1100
-    # Resume (False) does not create sessions by itself.
+    assert collector.active_focus == {}
+    kinds = [e[3] for e in open_events(db_path)]
+    assert "suspended" in kinds
+    # Resume ends the gap; instances were never closed.
     collector.on_sleep(False, now=1200)
-    assert collector.active_sessions == {}
+    assert "resumed" in [e[3] for e in open_events(db_path)]
+    assert open_instances(db_path)[0][4] == 0
 
 
-def test_suspend_gap_detection(collector):
+def test_suspend_gap_detection(collector, db_path):
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
     assert collector.check_suspend_gap(1000.0, 1005.0, threshold=30) is False
-    assert len(collector.active_sessions) == 1
+    assert len(collector.active_focus) == 1
     assert collector.check_suspend_gap(1000.0, 1100.0, threshold=30) is True
-    assert collector.active_sessions == {}
+    assert collector.active_focus == {}
+    assert "suspended" in [e[3] for e in open_events(db_path)]
 
 
-def test_pid_dead_reaps_inactive_only(collector, db_path):
+def test_reap_dead_closes_instance_not_stream(collector, db_path):
     own_pid = os.getpid()
     collector.observe("app.Focus", "F", own_pid, None, "native", 0, "HDMI-1", now=1000)
     collector.observe("app.Dead", "D", 999_999_999, None, "native", 1, "DP-1", now=1000)
     collector.reap_dead_pids("id:0", now=1010)
-    assert set(collector.active_sessions) == {"id:0"}
-    rows = open_rows(db_path)
-    dead = [r for r in rows if r[0] == "app.Dead"]
-    assert dead[0][3] == 1010
+    rows = {r[0]: r for r in open_instances(db_path)}
+    assert rows["app.Dead"][4] == 1  # closed
+    assert rows["app.Focus"][4] == 0  # alive instance stays open
 
 
-def test_heartbeat_bumps_end_time(collector, db_path):
-    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=1000)
+def test_heartbeat_repeatable_then_close(collector, db_path):
+    own_pid = os.getpid()
+    collector.observe("app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1000)
     collector.heartbeat(1005.0)
-    rows = open_rows(db_path)
-    assert rows[0][3] == 1005
-    # Session still active (heartbeat must not close it).
-    assert set(collector.active_sessions) == {"id:0"}
+    collector.heartbeat(1010.0)
+    rows = open_instances(db_path)
+    assert rows[0][3] == 1010  # last_seen advances repeatedly (old bug frozen it)
+    instance_id = collector.active_focus["id:0"]["instance_id"]
+    tracker.close_instance(collector.conn, instance_id, 1020, "test")
+    assert open_instances(db_path)[0][4] == 1
+
+
+def test_snapshot_inserts_instances_no_focus(collector, db_path, mock_bus):
+    from tests.conftest import focus_payload
+    mock_bus["all"] = [
+        dict(focus_payload("app.A", "A", pid=os.getpid()), focused=True),
+        dict(focus_payload("app.B", "B", pid=999_999_999 + 7), focused=False),
+    ]
+    summary = collector.snapshot_open_windows(now=2000)
+    assert summary["instances"] == 2
+    assert open_events(db_path) == []  # snapshot invents no focus
+    summary = collector.snapshot_open_windows(now=2001)
+    assert summary["instances"] == 0  # idempotent
 
 
 def test_signal_wakeup_poll_fallback_semantics():
@@ -264,7 +334,7 @@ def test_rss_under_30mb_after_stress(tmp_path):
         "m.init_db(sys.argv[2]);"
         "c = m.open_db(sys.argv[2]);"
         "col = m.SessionCollector(c, username='probe');"
-        "[col.observe(f'app.{i % 5}', 't', None, None, 'native',"
+        "[col.observe(f'app.{i % 5}', 't', 100000+i, None, 'native',"
         " 0, 'HDMI-1', now=3000000 + i) for i in range(2000)];"
         "print([l for l in open('/proc/self/status')"
         " if l.startswith('VmHWM')][0].split()[1])"
