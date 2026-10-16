@@ -141,6 +141,28 @@ def init_db(db_path: str | None = None) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = open_db(path)
     try:
+        legacy = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'usage_log'"
+        ).fetchone()[0]
+        if legacy:
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(usage_log)")
+            }
+            if "last_seen" not in cols or "is_closed" not in cols:
+                conn.close()
+                backup = f"{path}.bak.{int(time.time())}"
+                os.replace(path, backup)
+                for sidecar in (f"{path}-wal", f"{path}-shm"):
+                    try:
+                        os.remove(sidecar)
+                    except OSError:
+                        pass
+                logger.warning(
+                    "Legacy usage.db schema found; moved to %s and starting fresh",
+                    backup,
+                )
+                conn = open_db(path)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS usage_log (
@@ -315,8 +337,10 @@ def get_proc_start_time(pid: int | None) -> int:
             return 0
         with open(f"/proc/{pid}/stat", "r") as handle:
             fields = handle.read().rsplit(")", 1)[-1].split()
-        # Field 22 overall == index 20 after the comm field.
-        return int(fields[20])
+        # Fields after comm start at field 3 (state); starttime is field 22,
+        # i.e. index 19. (Index 20 is vsize, which changes as the process
+        # allocates — using it would fork a new instance on every poll.)
+        return int(fields[19])
     except (OSError, ValueError, IndexError):
         return 0
 

@@ -262,6 +262,63 @@ def test_snapshot_inserts_instances_no_focus(collector, db_path, mock_bus):
     assert summary["instances"] == 0  # idempotent
 
 
+def test_proc_start_time_is_stable_process_start_not_vsize():
+    """Regression: field 22 (starttime) is stable; field 23 (vsize) is not.
+
+    Using vsize as identity forked a new instance on every poll for a
+    still-open app (same pid, ever-changing identity value).
+    """
+    own = os.getpid()
+    first = tracker.get_proc_start_time(own)
+    assert first > 0
+    # Allocate to move vsize, then re-read: starttime must not move.
+    _sink = [object() for _ in range(20000)]
+    assert tracker.get_proc_start_time(own) == first
+    # Cross-check against an independent parse of /proc/self/stat.
+    with open(f"/proc/{own}/stat") as handle:
+        raw = handle.read()
+    assert int(raw.rsplit(")", 1)[-1].split()[19]) == first
+    assert tracker.get_proc_start_time(999_999_999) == 0
+    assert tracker.get_proc_start_time(None) == 0
+
+
+def test_same_live_pid_reuses_one_instance(collector, db_path):
+    """A still-open app resolves to one instance across polls."""
+    own_pid = os.getpid()
+    collector.observe("app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1000)
+    collector.observe("app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1005)
+    rows = open_instances(db_path)
+    assert len(rows) == 1
+    assert rows[0][5] == own_pid
+    assert len(open_events(db_path)) == 1
+
+
+def test_legacy_db_is_backed_up_and_recreated(tmp_path):
+    """Old-schema databases are discarded (moved aside), never migrated."""
+    db = str(tmp_path / "usage.db")
+    old = sqlite3.connect(db)
+    try:
+        old.execute(
+            "CREATE TABLE usage_log (id INTEGER PRIMARY KEY, app_id TEXT,"
+            " app_name TEXT, start_time INTEGER, end_time INTEGER)"
+        )
+        old.execute("INSERT INTO usage_log VALUES (1, 'x', 'X', 5, 9)")
+        old.commit()
+    finally:
+        old.close()
+    tracker.init_db(db)
+    assert len(list(tmp_path.glob("usage.db.bak.*"))) == 1
+    conn = sqlite3.connect(db)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(usage_log)")}
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert {"last_seen", "is_closed"} <= cols
+    assert "focus_events" in tables
+
+
 def test_signal_wakeup_poll_fallback_semantics():
     wakeup = tracker.SignalWakeup()
     assert wakeup.wait(0.01) is False  # poll timeout path
