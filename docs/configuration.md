@@ -20,10 +20,15 @@ All `*_PATH` variables support `~` expansion.
 | `--dev` | temp-dir DB, stderr logs, no D-Bus wait |
 | `--db-path PATH` | override `TRACKER_DB_PATH` |
 | `--log-path PATH` | override `TRACKER_LOG_PATH` |
+| `--log-level LEVEL` | set verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`; defaults to `INFO` (or `DEBUG` with `--dev`) |
 | `--poll-interval N` | override poll cadence |
 | `--heartbeat-interval N` | override heartbeat |
 | `--no-wait` | skip startup D-Bus wait |
 | `--no-subscribe` | poll-only mode (no signal subscription) |
+
+Set `--log-level` independently from the database path; for example,
+`./wayland-usage-tracker.py --log-level DEBUG` enables debug logs while
+continuing to use the configured `TRACKER_DB_PATH`.
 
 ## Resource budgets
 

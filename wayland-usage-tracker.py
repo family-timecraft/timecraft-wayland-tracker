@@ -1085,6 +1085,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="temp-DB mode: isolated DB in $TMPDIR, stderr logs")
     parser.add_argument("--db-path", default=None)
     parser.add_argument("--log-path", default=None)
+    parser.add_argument(
+        "--log-level",
+        type=str.upper,
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default=None,
+        help="logging verbosity (default: DEBUG in --dev mode, otherwise INFO)",
+    )
     parser.add_argument("--poll-interval", type=int, default=None)
     parser.add_argument("--heartbeat-interval", type=int, default=None)
     parser.add_argument("--no-wait", action="store_true",
@@ -1094,10 +1101,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def setup_logging(log_path: str | None, dev_mode: bool) -> None:
+def setup_logging(
+    log_path: str | None, dev_mode: bool, log_level: str | None = None
+) -> None:
+    level = log_level or ("DEBUG" if dev_mode else "INFO")
+    print(f"Logging to {'stderr' if dev_mode or not log_path else log_path} at {level}")
     if dev_mode or not log_path:
         logging.basicConfig(
-            level=logging.DEBUG if dev_mode else logging.INFO,
+            level=getattr(logging, level),
             format="%(asctime)s [%(levelname)s] %(message)s",
             stream=sys.stderr,
         )
@@ -1105,7 +1116,7 @@ def setup_logging(log_path: str | None, dev_mode: bool) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         logging.basicConfig(
             filename=log_path,
-            level=logging.INFO,
+            level=getattr(logging, level),
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
 
@@ -1131,7 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
         no_wait = args.no_wait
     suspend_threshold = max(poll_interval * 5, 30)
 
-    setup_logging(log_path, args.dev)
+    setup_logging(log_path, args.dev, args.log_level)
     logger.info("=== TimeCraft tracker starting (dev=%s, db=%s) ===", args.dev, db_path)
     init_db(db_path)
     conn = open_db(db_path)

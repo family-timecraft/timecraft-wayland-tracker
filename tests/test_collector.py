@@ -447,6 +447,9 @@ def test_dev_arg_parsing(tmp_path):
     args = tracker.parse_args(["--dev"])
     assert args.dev is True
     args = tracker.parse_args(["--db-path", str(tmp_path / "x.db"),
-                               "--poll-interval", "5", "--no-subscribe"])
+                               "--poll-interval", "5", "--no-subscribe",
+                               "--log-level", "debug"])
     assert args.poll_interval == 5
     assert args.no_subscribe is True
+    assert args.db_path == str(tmp_path / "x.db")
+    assert args.log_level == "DEBUG"
