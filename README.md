@@ -1,12 +1,10 @@
-# timecraft-wayland-tracker
+# TimeCraft Wayland Tracker
 
 Unprivileged Linux systemd session-tracking daemon (Usage Capture context).
 Polls the GNOME Shell `focused-window-dbus@local` extension over D-Bus,
 keeps one active Usage Session per monitor, and persists raw sessions into
 `usage.db` (WAL). Tag derivation and enforcement live downstream and are
 deliberately out of scope — `usage_log` is the contract.
-
-Behavioral reference (read-only): `wayland-usage-tracker-old/wayland-usage-tracker.py`.
 
 ## Quick start
 
@@ -40,3 +38,12 @@ TRACKER_DB_PATH=~/.local/share/wayland-usage/usage.db systemctl --user restart t
 - [Overview](docs/overview.md) — architecture, session lifecycle, D-Bus contract
 - [Configuration](docs/configuration.md) — env vars, CLI flags, resource budgets
 - [Workflows](docs/workflows.md) — testing, debugging, service management
+
+---
+
+## Contributing
+
+Code contributions are not currently accepted; suggestions, bug reports, and
+comments are welcome. See the
+[organization contributing guide](https://github.com/family-timecraft/.github/blob/main/CONTRIBUTING.md)
+and this repository's [CONTRIBUTING.md](./CONTRIBUTING.md).

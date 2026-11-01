@@ -5,11 +5,10 @@ Usage Capture context: polls the GNOME Shell ``focused-window-dbus@local``
 extension over D-Bus, maintains one active :term:`Usage Session` per
 :term:`Monitor Key`, and persists raw sessions into ``usage.db`` (WAL).
 
-Behavioral reference: ``wayland-usage-tracker-old/wayland-usage-tracker.py``
-(immutable). Tag derivation lives downstream (Tag Processing context) and is
+Tag derivation lives downstream (Tag Processing context) and is
 deliberately *not* performed here — ``usage_log`` is the contract.
 
-Features (per issue #3):
+Features:
 
 * D-Bus ``FocusChanged`` subscriber with ``--poll-interval`` (default 2 s)
   poll-fallback heartbeat via :class:`SignalWakeup`.
@@ -73,7 +72,7 @@ try:
 except Exception:
     CURRENT_USER = os.environ.get("USER", "unknown")
 
-# Apps never logged (per business-rules.md#1.6).
+# Apps never logged.
 IGNORE_APPS = {"", "gnome-shell", "gjs", "org.gnome.Shell"}
 
 FOCUSED_BUS_NAME = "org.gnome.Shell.Extensions.FocusedWindow"
