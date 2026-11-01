@@ -31,8 +31,10 @@ In addition to the organization agreements:
 
 - **Zero dependencies:** standard library plus system `dbus` only.
 - **Contract-bound:** the D-Bus surface consumed from the GNOME Shell
-  extension follows the canonical contract in `timecraft-ts-shared`; the
-  persisted `usage_log` shape is the contract with the desktop application.
+  extension follows the canonical contract in `gnome-shell-extension-focused-window`
+  ([contract reference](https://github.com/family-timecraft/gnome-shell-extension-focused-window/blob/main/docs/dbus-reference.md));
+  the persisted `usage_log` shape is the contract with the desktop
+  application.
 - Architecture and configuration changes are reflected in `docs/` in the
   same change (`docs/overview.md`, `docs/configuration.md`).
 - The behavioral domain logic is settled; changes to session lifecycle or
