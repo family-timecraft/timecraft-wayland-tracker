@@ -1,4 +1,4 @@
-# timecraft-wayland-tracker
+# TimeCraft Wayland Tracker
 
 Unprivileged Linux systemd session-tracking daemon (Usage Capture context).
 Polls the GNOME Shell `focused-window-dbus@local` extension over D-Bus,
