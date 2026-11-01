@@ -46,8 +46,7 @@ sessions with reason `shutdown`.
 ## Running the Tauri desktop against the dev DB
 
 The desktop reads the same DB via `TRACKER_DB_PATH`
-(`timecraft-desktop-linux/src-tauri/src/analytics.rs:44-49`,
-default `~/.local/share/timecraft-tracker/usage.db`). Point it at
+(default `~/.local/share/timecraft-tracker/usage.db`). Point it at
 the dev-stack DB:
 
 ```bash

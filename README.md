@@ -6,8 +6,6 @@ keeps one active Usage Session per monitor, and persists raw sessions into
 `usage.db` (WAL). Tag derivation and enforcement live downstream and are
 deliberately out of scope — `usage_log` is the contract.
 
-Behavioral reference (read-only): `wayland-usage-tracker-old/wayland-usage-tracker.py`.
-
 ## Quick start
 
 Requires Ubuntu 24.04+ with GNOME 45+ on Wayland. Python 3 stdlib +
