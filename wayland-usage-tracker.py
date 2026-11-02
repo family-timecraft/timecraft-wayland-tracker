@@ -43,6 +43,27 @@ except Exception:  # pragma: no cover - headless CI has no dbus mainloop
     dbus = None  # type: ignore[assignment]
     DBusGMainLoop = None  # type: ignore[assignment]
 
+# GLib is loaded lazily: poll-only runs (headless CI, --no-subscribe) must not
+# pay its RSS cost, and the import order keeps ``import tracker`` working in
+# environments without PyGObject.
+GLib = None  # type: ignore[assignment]
+_GLIB_STATE = "untried"  # untried | loaded | missing
+
+
+def load_glib():
+    """Import GLib once; returns the module or None (poll-only fallback)."""
+    global GLib, _GLIB_STATE
+    if _GLIB_STATE == "untried":
+        try:
+            from gi.repository import GLib as _glib
+        except Exception:  # pragma: no cover - no PyGObject installed
+            _GLIB_STATE = "missing"
+        else:
+            GLib = _glib
+            _GLIB_STATE = "loaded"
+    return GLib
+
+
 import json
 
 # === Configuration ===
@@ -406,9 +427,19 @@ def _session_bus():  # pragma: no cover - requires live session bus
     return dbus.SessionBus()
 
 
-def wait_for_dbus_service(timeout: int = DBUS_SERVICE_WAIT) -> bool:
+def wait_for_dbus_service(
+    timeout: int = DBUS_SERVICE_WAIT, stop: "callable | None" = None  # type: ignore[valid-type]
+) -> bool:
+    """Wait for the extension to answer; ``stop()`` aborts the wait early.
+
+    Without ``stop``, a Ctrl-C during startup still waited out the full
+    timeout because the wait loop never observed the stop flag.
+    """
     start = time.time()
     while time.time() - start < timeout:
+        if stop is not None and stop():
+            logger.debug("Startup wait aborted by stop request")
+            return False
         try:
             bus = _session_bus()
             proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
@@ -1121,6 +1152,192 @@ def setup_logging(
         )
 
 
+# === Poll session + loop drivers ===
+
+class PollSession:
+    """One collector run: shared state, a single poll iteration, shutdown.
+
+    Two drivers run it:
+
+    * :func:`run_glib` (preferred) — one GLib main loop drives both the poll
+      timer *and* D-Bus signal dispatch, so ``FocusChanged`` can trigger an
+      immediate sample instead of waiting out the poll timeout. Without a
+      running loop the subscription registered by ``subscribe_focus_changed``
+      never fires: dbus-python only invokes receivers from the GLib context.
+    * :func:`run_blocking` — fallback for environments without GLib, where the
+      wakeup flag can never be raised and only the poll timer fires.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        collector: SessionCollector,
+        poll_interval: float,
+        heartbeat_interval: float,
+        suspend_threshold: int,
+    ) -> None:
+        self.conn = conn
+        self.collector = collector
+        self.poll_interval = poll_interval
+        self.heartbeat_interval = heartbeat_interval
+        self.suspend_threshold = suspend_threshold
+        self.stop = threading.Event()
+        self.wakeup = SignalWakeup()
+        self.loop = None  # set by run_glib; None => flag-based wakeup only
+        self.fatal: BaseException | None = None
+        self.samples = 0
+        self.outage_since: float | None = None
+        self.pending_recovery = False
+        self.last_heartbeat = time.time()
+        self.last_loop_ts = time.time()
+
+    # -- driver control ---------------------------------------------------
+
+    def request_stop(self, signum=None, frame=None) -> None:
+        if signum is not None:
+            logger.info("Signal %s received; shutting down", signum)
+        self.stop.set()
+        self.wakeup.notify()
+
+    def notify(self, *args, **kwargs) -> None:
+        """D-Bus signal target: ask the running driver for one immediate step.
+
+        Under GLib the step is queued as an idle source, so it never runs
+        re-entrantly inside a blocking D-Bus call; without GLib this degrades
+        to the coalescing wakeup flag of :class:`SignalWakeup`.
+        """
+        if self.loop is not None:
+            GLib.idle_add(self._idle_step)
+        else:
+            self.wakeup.notify()
+
+    def _idle_step(self) -> bool:
+        self._run_step()
+        return False  # one-shot idle source
+
+    def _run_step(self) -> bool:
+        """Run one iteration; False tells the driver to stop looping.
+
+        Every escape route is funnelled here: GLib discards exceptions raised
+        inside callbacks, which would otherwise leave a running loop with no
+        timers — a hang instead of a crash.
+        """
+        if self.stop.is_set():
+            self._quit_loop()
+            return False
+        try:
+            self.step()
+        except BaseException as exc:  # pragma: no cover - driver safety net
+            self.fatal = exc
+            self._quit_loop()
+            return False
+        if self.stop.is_set():
+            self._quit_loop()
+            return False
+        return True
+
+    def _quit_loop(self) -> None:
+        if self.loop is not None:
+            self.loop.quit()
+
+    # -- one poll iteration ------------------------------------------------
+
+    def step(self) -> None:
+        now_ts = time.time()
+        if self.collector.check_suspend_gap(
+            self.last_loop_ts, now_ts, self.suspend_threshold
+        ):
+            if not is_screen_locked():
+                self.collector.on_resume_after_gap(now_ts)
+                self.collector.snapshot_open_windows(now_ts)
+            self.last_heartbeat = now_ts
+        self.last_loop_ts = now_ts
+
+        locked_now = is_screen_locked()
+        if locked_now != self.collector.screen_locked:
+            self.collector.on_lock_changed(locked_now)
+            if not locked_now:
+                self.collector.snapshot_open_windows()
+
+        if not self.collector.screen_locked:
+            try:
+                sample = get_current_active_window()
+            except Exception:
+                logger.exception("Error in polling loop (inner)")
+                sample = (None,) * 8
+            app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id = sample
+            now = int(time.time())
+            self.collector.observe(
+                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
+                window_id=window_id,
+            )
+            self.samples += 1
+
+        if self.heartbeat_interval > 0:
+            now = time.time()
+            if now - self.last_heartbeat >= self.heartbeat_interval:
+                self.collector.heartbeat(now)
+                self.collector.reap_dead_instances(now)
+                self.last_heartbeat = now
+
+    def shutdown(self) -> None:
+        ts = int(time.time())
+        for key in list(self.collector.active_focus.keys()):
+            self.collector._close_stream(key, KIND_SHUTDOWN, ts)
+        append_focus_event(
+            self.conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
+        )
+        self.conn.close()
+        logger.info("Tracker stopped")
+
+
+def run_blocking(session: PollSession) -> None:
+    """Poll-only driver (no GLib): timer cadence + wakeup flag."""
+    while session._run_step():
+        session.wakeup.wait(session.poll_interval)
+
+
+def _add_unix_signal(signum: int, handler) -> None:
+    """Attach ``signum`` to the running GLib loop (no Python handler involved).
+
+    ``GLib.unix_signal_add`` lives in the ``GLibUnix`` namespace on current
+    PyGObject and is deprecated at its old spelling; keep it only as fallback.
+    """
+    try:
+        from gi.repository import GLibUnix
+    except Exception:  # pragma: no cover - PyGObject without GLibUnix
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+        return
+    if hasattr(GLibUnix, "signal_add"):
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+    else:  # pragma: no cover - very old GLibUnix
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+
+
+def run_glib(session: PollSession) -> None:
+    """Preferred driver: one GLib loop for the poll timer *and* signals."""
+    if session.stop.is_set():
+        return
+    if load_glib() is None:  # pragma: no cover - main() checks first
+        raise RuntimeError("GLib driver requested but PyGObject is unavailable")
+    loop = GLib.MainLoop()
+    session.loop = loop
+    try:
+        GLib.timeout_add(
+            max(1, int(session.poll_interval * 1000)), session._run_step
+        )
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            # GLib must own the signal while the loop runs: a Python handler
+            # would not execute until the loop returned to the bytecode loop,
+            # i.e. never.
+            _add_unix_signal(sig, lambda s=sig: (session.request_stop(s), True)[1])
+        loop.run()
+    except KeyboardInterrupt:  # pragma: no cover - GLib owns SIGINT here
+        session.request_stop(signal.SIGINT)
+    finally:
+        session.loop = None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     dev_dir = None
@@ -1147,93 +1364,61 @@ def main(argv: list[str] | None = None) -> int:
     init_db(db_path)
     conn = open_db(db_path)
     collector = SessionCollector(conn)
-
-    stop = threading.Event()
-    wakeup = SignalWakeup()
-
-    def _handle_stop(signum, frame):
-        logger.info("Signal %s received; shutting down", signum)
-        stop.set()
-        wakeup.notify()
+    session = PollSession(
+        conn, collector, poll_interval, heartbeat_interval, suspend_threshold
+    )
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            signal.signal(sig, _handle_stop)
+            signal.signal(sig, session.request_stop)
         except (OSError, ValueError):
             pass
 
-    if not no_wait and not wait_for_dbus_service():
+    if not no_wait and not wait_for_dbus_service(
+        stop=lambda: session.stop.is_set()
+    ):
+        if session.stop.is_set():
+            logger.info("Startup interrupted; shutting down")
+            return 0
         logger.error("Exiting: D-Bus service unavailable")
         return 1
 
     if not args.no_subscribe and dbus is not None:
-        subscribe_focus_changed(wakeup)
+        subscribe_focus_changed(session)
         subscribe_lock_sleep(
-            wakeup,
+            session,
             on_lock=lambda locked: collector.on_lock_changed(locked),
             on_sleep=lambda sleeping: collector.on_sleep(sleeping),
         )
 
     collector.snapshot_open_windows()
-    last_heartbeat = time.time()
-    last_loop_ts = time.time()
+    session.last_heartbeat = time.time()
+    session.last_loop_ts = time.time()
+    glib = load_glib()
     logger.info(
-        "Entering main loop (poll: %d s, heartbeat: %d s, suspend-threshold: %d s)",
+        "Entering main loop (poll: %s s, heartbeat: %s s, suspend-threshold: %s s,"
+        " driver: %s)",
         poll_interval, heartbeat_interval, suspend_threshold,
+        "glib" if glib is not None else "blocking",
     )
     try:
-        while not stop.is_set():
-            now_ts = time.time()
-            if collector.check_suspend_gap(last_loop_ts, now_ts, suspend_threshold):
-                if not is_screen_locked():
-                    collector.on_resume_after_gap(now_ts)
-                    collector.snapshot_open_windows(now_ts)
-                last_heartbeat = now_ts
-            last_loop_ts = now_ts
-
-            locked_now = is_screen_locked()
-            if locked_now != collector.screen_locked:
-                collector.on_lock_changed(locked_now)
-                if not locked_now:
-                    collector.snapshot_open_windows()
-
-            if not collector.screen_locked:
-                try:
-                    sample = get_current_active_window()
-                except Exception:
-                    logger.exception("Error in polling loop (inner)")
-                    sample = (None,) * 8
-                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id = sample
-                now = int(time.time())
-                collector.observe(
-                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
-                    window_id=window_id,
-                )
-
-            if heartbeat_interval > 0:
-                now = time.time()
-                if now - last_heartbeat >= heartbeat_interval:
-                    collector.heartbeat(now)
-                    collector.reap_dead_instances(now)
-                    last_heartbeat = now
-
-            if stop.is_set():
-                break
-            wakeup.wait(poll_interval)
+        if glib is not None:
+            run_glib(session)
+        else:
+            logger.warning(
+                "GLib unavailable: D-Bus signals are never dispatched"
+                " (poll fallback only)"
+            )
+            run_blocking(session)
+        if session.fatal is not None:
+            raise session.fatal
     except KeyboardInterrupt:
         logger.info("Termination signal received")
     except Exception:
         logger.exception("Fatal error in main loop")
         raise
     finally:
-        ts = int(time.time())
-        for key in list(collector.active_focus.keys()):
-            collector._close_stream(key, KIND_SHUTDOWN, ts)
-        append_focus_event(
-            conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
-        )
-        conn.close()
-        logger.info("Tracker stopped")
+        session.shutdown()
     return 0
 
 
