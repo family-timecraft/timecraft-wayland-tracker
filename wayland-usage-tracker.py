@@ -106,6 +106,9 @@ DBUS_CALL_TIMEOUT = get_env_float("TRACKER_DBUS_CALL_TIMEOUT", 2.0, minimum=0.1)
 # service that errored is skipped before it is tried again.
 LOCK_CACHE_TTL = get_env_float("TRACKER_LOCK_TTL", 1.0, minimum=0.0)
 LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
+# last_seen freshness: the heartbeat is the authority, observe() only nudges
+# it — one write per interval instead of one per poll iteration.
+TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -945,6 +948,9 @@ class SessionCollector:
         self.screen_locked = False
         self._open: dict[str, bool] = {}
         self._stream_monitors: dict[str, tuple] = {}
+        # Seconds timestamp of the last last_seen write (global throttle, see
+        # TOUCH_INTERVAL): steady-state repolls must not cost a write each.
+        self._last_touch = 0
 
     @property
     def active_sessions(self) -> dict[str, dict]:
@@ -1026,7 +1032,12 @@ class SessionCollector:
                 self.conn, app_id, app_name, pid, executable_path,
                 sandbox_type, proc_start_time, ts, self.username,
             )
-            touch_instance(self.conn, inst["instance_id"], ts)
+            # ensure_instance already stamped start_time on insert; only nudge
+            # last_seen at most once per TOUCH_INTERVAL (heartbeat does the
+            # rest), so a steady-state repoll costs a SELECT, not a write.
+            if TOUCH_INTERVAL <= 0 or ts - self._last_touch >= TOUCH_INTERVAL:
+                touch_instance(self.conn, inst["instance_id"], ts)
+                self._last_touch = ts
             current = self.active_focus.get(key)
             if (
                 current

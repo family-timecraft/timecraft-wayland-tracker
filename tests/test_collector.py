@@ -270,6 +270,29 @@ def test_heartbeat_repeatable_then_close(collector, db_path):
     assert open_instances(db_path)[0][4] == 1
 
 
+def test_touch_is_throttled_off_the_hot_path(
+    collector, db_path, tracker_module, monkeypatch
+):
+    """Steady-state repolls must not write: one touch per TOUCH_INTERVAL.
+
+    Patches ``tracker_module`` (the conftest module the collector fixture is
+    built from), not this file's own re-loaded copy of the tracker.
+    """
+    assert tracker_module.TOUCH_INTERVAL > 0
+    writes = []
+    monkeypatch.setattr(
+        tracker_module, "touch_instance", lambda *args, **kwargs: writes.append(args)
+    )
+    for ts in (1000, 1001, 1002, 1004):  # same window, inside the interval
+        collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
+                          now=ts, window_id=1)
+    assert len(writes) == 1  # only the first observation wrote
+    collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
+                      now=1010, window_id=1)  # past TOUCH_INTERVAL
+    assert len(writes) == 2
+    assert collector._last_touch == 1010
+
+
 def test_snapshot_inserts_instances_no_focus(collector, db_path, mock_bus):
     from tests.conftest import focus_payload
     mock_bus["all"] = [
