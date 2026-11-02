@@ -1104,6 +1104,7 @@ def setup_logging(
     log_path: str | None, dev_mode: bool, log_level: str | None = None
 ) -> None:
     level = log_level or ("DEBUG" if dev_mode else "INFO")
+    print("Tip: add --log-path /dev/stderr (or run with --dev) to see logs in the terminal")
     print(f"Logging to {'stderr' if dev_mode or not log_path else log_path} at {level}")
     if dev_mode or not log_path:
         logging.basicConfig(
