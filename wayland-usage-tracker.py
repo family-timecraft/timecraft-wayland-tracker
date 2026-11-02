@@ -99,6 +99,13 @@ SUSPEND_GAP_THRESHOLD = int(get_env_float(
     "TRACKER_SUSPEND_GAP_THRESHOLD", max(POLL_INTERVAL * 5, 30)
 ))
 DBUS_SERVICE_WAIT = int(os.environ.get("TRACKER_DBUS_WAIT", "30"))
+# dbus-python defaults to 25 s per blocking call; three calls per iteration
+# made one stalled service cost minutes of focus coverage.
+DBUS_CALL_TIMEOUT = get_env_float("TRACKER_DBUS_CALL_TIMEOUT", 2.0, minimum=0.1)
+# Lock-state caching: how long a probe result stays fresh, and how long a
+# service that errored is skipped before it is tried again.
+LOCK_CACHE_TTL = get_env_float("TRACKER_LOCK_TTL", 1.0, minimum=0.0)
+LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -428,6 +435,18 @@ def determine_sandbox_type(
 
 # === D-Bus access (poll path; each failure returns a sentinel, never raises) ===
 
+def _iface_call(func, *args, timeout: float = DBUS_CALL_TIMEOUT):
+    """Invoke a D-Bus proxy method with a bounded timeout.
+
+    dbus-python waits up to 25 s by default. Test doubles that take no
+    keyword arguments fall back to the plain call.
+    """
+    try:
+        return func(*args, timeout=timeout)
+    except TypeError:
+        return func(*args)
+
+
 def _session_bus():  # pragma: no cover - requires live session bus
     if dbus is None:
         raise RuntimeError("dbus module unavailable")
@@ -456,7 +475,7 @@ def wait_for_dbus_service(
             bus = _session_bus()
             proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
             iface = dbus.Interface(proxy, FOCUSED_IFACE)
-            json.loads(str(iface.Get()))
+            json.loads(str(_iface_call(iface.Get)))
             logger.info("D-Bus service found and responding")
             return True
         except Exception as e:
@@ -466,28 +485,117 @@ def wait_for_dbus_service(
     return False
 
 
-def is_screen_locked() -> bool:
-    """Poll ScreenSaver state; unknown service means unlocked (sentinel False)."""
+LOCK_SERVICES = (
+    ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
+    (
+        "org.freedesktop.ScreenSaver",
+        "/org/freedesktop/ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+    ),
+)
+
+
+def probe_screen_lock(
+    preferred: str | None = None, skip: "set[str] | None" = None  # type: ignore[valid-type]
+) -> tuple[bool, str | None, list[str]]:
+    """Poll ScreenSaver state.
+
+    Returns ``(locked, answering service, services that errored)``. An unknown
+    service still means unlocked (sentinel False); ``preferred`` is tried
+    first so a known-good answer costs one round-trip instead of two, and
+    ``skip`` lets the caller drop services that just failed.
+    """
     if dbus is None:
-        return False
-    for service, path, iface in (
-        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
-        (
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-        ),
-    ):
+        return False, None, []
+    services = LOCK_SERVICES
+    if preferred:
+        services = tuple(s for s in services if s[0] == preferred) + tuple(
+            s for s in services if s[0] != preferred
+        )
+    failed: list[str] = []
+    for service, path, iface_name in services:
+        if skip and service in skip:
+            logger.debug(
+                "is_screen_locked: service=%s skipped (recent failure)", service
+            )
+            continue
         try:
             bus = _session_bus()
             proxy = bus.get_object(service, path)
-            active = bool(dbus.Interface(proxy, iface).GetActive())
+            active = bool(_iface_call(dbus.Interface(proxy, iface_name).GetActive))
             logger.debug("is_screen_locked: service=%s GetActive()=%s", service, active)
-            return active
+            return active, service, failed
         except Exception as e:
             logger.debug("is_screen_locked: service=%s unavailable: %s", service, e)
-            continue
-    return False
+            failed.append(service)
+    return False, None, failed
+
+
+def is_screen_locked() -> bool:
+    """Poll ScreenSaver state; unknown service means unlocked (sentinel False)."""
+    return probe_screen_lock()[0]
+
+
+class ScreenLockCache:
+    """TTL + sticky service preference so the hot loop stops re-probing.
+
+    One ``is_screen_locked()`` call costs up to two blocking round-trips, one
+    of them to a service that may never answer. The cache keeps the last
+    result for ``ttl`` seconds, skips services that just errored for
+    ``unhealthy_ttl`` seconds, and — when nothing answers at all — stops
+    asking for ``unhealthy_ttl`` instead of once per poll.
+    """
+
+    def __init__(
+        self,
+        ttl: float = LOCK_CACHE_TTL,
+        unhealthy_ttl: float = LOCK_PROBE_TTL,
+        clock=time.monotonic,
+    ) -> None:
+        self._ttl = ttl
+        self._unhealthy_ttl = unhealthy_ttl
+        self._clock = clock
+        self._value = False
+        self._next_probe = float("-inf")
+        self._preferred: str | None = None
+        self._unhealthy_until: dict[str, float] = {}
+        self.probes = 0
+        self.hits = 0
+
+    def is_locked(self) -> bool:
+        now = self._clock()
+        if now < self._next_probe:
+            self.hits += 1
+            return self._value
+        self.probes += 1
+        self._unhealthy_until = {
+            name: until
+            for name, until in self._unhealthy_until.items()
+            if until > now
+        }
+        locked, service, failed = probe_screen_lock(
+            preferred=self._preferred, skip=set(self._unhealthy_until)
+        )
+        for name in failed:
+            self._unhealthy_until[name] = now + self._unhealthy_ttl
+        if service is None:
+            # Nothing answered: keep the unlocked sentinel, stop asking.
+            self._next_probe = now + self._unhealthy_ttl
+        else:
+            self._preferred = service
+            self._next_probe = now + self._ttl
+        self._value = locked
+        return locked
+
+    def set(self, locked: bool) -> None:
+        """Adopt a signal-delivered value as fresh.
+
+        Without this the cached probe would disagree with the value the
+        ``ActiveChanged`` signal just applied, and the next poll would flip
+        the lock state back — visible as lock/unlock flapping.
+        """
+        self._value = bool(locked)
+        self._next_probe = self._clock() + self._ttl
 
 
 def get_current_active_window() -> tuple:
@@ -496,7 +604,7 @@ def get_current_active_window() -> tuple:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.Get()))
+        data = json.loads(str(_iface_call(iface.Get)))
         if not data.get("focused"):
             return None, None, None, None, None, None, None, None
         app_id = data.get("app_id", "")
@@ -533,7 +641,7 @@ def get_visible_windows() -> list:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.GetVisibleWindows()))
+        data = json.loads(str(_iface_call(iface.GetVisibleWindows)))
         if not isinstance(data, list):
             return []
         return data
@@ -553,7 +661,7 @@ def get_all_windows() -> list:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.GetAllWindows()))
+        data = json.loads(str(_iface_call(iface.GetAllWindows)))
         if not isinstance(data, list):
             return []
         return data
@@ -1270,6 +1378,7 @@ class PollSession:
         self.suspend_threshold = suspend_threshold
         self.stop = threading.Event()
         self.wakeup = SignalWakeup()
+        self.lock_cache = ScreenLockCache()
         self.loop = None  # set by run_glib; None => flag-based wakeup only
         self.fatal: BaseException | None = None
         self.samples = 0
@@ -1335,6 +1444,19 @@ class PollSession:
         if self.loop is not None:
             self.loop.quit()
 
+    def handle_lock_signal(self, locked: bool) -> None:
+        """``ScreenSaver.ActiveChanged``: adopt the value, then account it.
+
+        The cache must learn the new value too, otherwise the next probe
+        returns the pre-signal state and the lock flips back.
+        """
+        self.lock_cache.set(locked)
+        self.collector.on_lock_changed(locked)
+
+    def handle_sleep_signal(self, sleeping: bool) -> None:
+        """``login1.PrepareForSleep``: account suspend/resume transitions."""
+        self.collector.on_sleep(sleeping)
+
     # -- one poll iteration ------------------------------------------------
 
     def step(self) -> None:
@@ -1342,13 +1464,13 @@ class PollSession:
         if self.collector.check_suspend_gap(
             self.last_loop_ts, now_ts, self.suspend_threshold
         ):
-            if not is_screen_locked():
+            if not self.lock_cache.is_locked():
                 self.collector.on_resume_after_gap(now_ts)
                 self.collector.snapshot_open_windows(now_ts)
             self.last_heartbeat = now_ts
         self.last_loop_ts = now_ts
 
-        locked_now = is_screen_locked()
+        locked_now = self.lock_cache.is_locked()
         if locked_now != self.collector.screen_locked:
             self.collector.on_lock_changed(locked_now)
             if not locked_now:
@@ -1482,8 +1604,8 @@ def main(argv: list[str] | None = None) -> int:
         subscribe_focus_changed(session)
         subscribe_lock_sleep(
             session,
-            on_lock=lambda locked: collector.on_lock_changed(locked),
-            on_sleep=lambda sleeping: collector.on_sleep(sleeping),
+            on_lock=session.handle_lock_signal,
+            on_sleep=session.handle_sleep_signal,
         )
 
     collector.snapshot_open_windows()
