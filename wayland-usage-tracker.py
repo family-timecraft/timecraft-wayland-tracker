@@ -109,6 +109,9 @@ LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
 # last_seen freshness: the heartbeat is the authority, observe() only nudges
 # it — one write per interval instead of one per poll iteration.
 TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
+# How often the sampling counters are summarised (DEBUG): this is the number
+# to watch when wondering whether fast switches are being dropped.
+STATS_LOG_INTERVAL = get_env_float("TRACKER_STATS_LOG_INTERVAL", 30.0, minimum=1.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -951,6 +954,11 @@ class SessionCollector:
         # Seconds timestamp of the last last_seen write (global throttle, see
         # TOUCH_INTERVAL): steady-state repolls must not cost a write each.
         self._last_touch = 0
+        # Sampling counters: reported by PollSession so a dropped focus
+        # switch is visible instead of only inferable from the DB.
+        self.samples = 0
+        self.focus_rows = 0
+        self.duplicates = 0
 
     @property
     def active_sessions(self) -> dict[str, dict]:
@@ -1017,6 +1025,7 @@ class SessionCollector:
         server pid) still split focus via ``window_id``.
         """
         ts = int(now if now is not None else time.time())
+        self.samples += 1
         if app_id in IGNORE_APPS:
             app_id = None
             app_name = None
@@ -1046,11 +1055,19 @@ class SessionCollector:
                 and current.get("window_id") == window_id
                 and self._stream_is_open(key)
             ):
+                # Steady state: the dominant path, and the one that looks like
+                # "no focus events" in a log unless it says otherwise.
+                self.duplicates += 1
+                logger.debug(
+                    "Focus unchanged: %s (%s) [monitor %s]",
+                    app_id, app_name, key,
+                )
                 return  # same window repoll: no new event
             append_focus_event(
                 self.conn, inst["instance_id"], app_name, monitor_id,
                 monitor_connector, key, KIND_FOCUS, ts, window_id,
             )
+            self.focus_rows += 1
             self._mark_open(key, True)
             self._stream_monitors[key] = (monitor_id, monitor_connector)
             self.active_focus[key] = {
@@ -1070,6 +1087,10 @@ class SessionCollector:
                 app_id, app_name, inst["instance_id"], key,
             )
         else:
+            logger.debug(
+                "No focused window (monitor=%s, connector=%s)",
+                monitor_id, monitor_connector,
+            )
             if monitor_id is not None or monitor_connector:
                 key = monitor_key(monitor_id, monitor_connector)
                 self._close_stream(key, KIND_UNFOCUSED, ts)
@@ -1392,11 +1413,11 @@ class PollSession:
         self.lock_cache = ScreenLockCache()
         self.loop = None  # set by run_glib; None => flag-based wakeup only
         self.fatal: BaseException | None = None
-        self.samples = 0
         self.outage_since: float | None = None
         self.pending_recovery = False
         self.last_heartbeat = time.time()
         self.last_loop_ts = time.time()
+        self.last_stats = time.time()
         self.throttle = SampleThrottle(
             self._run_step, self._schedule_step, min_interval=SAMPLE_MIN_INTERVAL
         )
@@ -1499,7 +1520,6 @@ class PollSession:
                 app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
                 window_id=window_id,
             )
-            self.samples += 1
 
         if self.heartbeat_interval > 0:
             now = time.time()
@@ -1507,6 +1527,23 @@ class PollSession:
                 self.collector.heartbeat(now)
                 self.collector.reap_dead_instances(now)
                 self.last_heartbeat = now
+
+        self.maybe_log_stats()
+
+    def maybe_log_stats(self) -> None:
+        """Periodic DEBUG summary: is sampling happening, is focus recorded?"""
+        now = time.time()
+        if now - self.last_stats < STATS_LOG_INTERVAL:
+            return
+        self.last_stats = now
+        collector = self.collector
+        logger.debug(
+            "Sampling: samples=%d focus_rows=%d duplicates=%d"
+            " (unchanged %.0f%% of samples)",
+            collector.samples, collector.focus_rows, collector.duplicates,
+            (100.0 * collector.duplicates / collector.samples)
+            if collector.samples else 0.0,
+        )
 
     def shutdown(self) -> None:
         ts = int(time.time())
