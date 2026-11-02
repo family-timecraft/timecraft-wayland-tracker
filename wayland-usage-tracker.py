@@ -134,6 +134,10 @@ OUTAGE_GRACE = get_env_float("TRACKER_OUTAGE_GRACE", 5.0, minimum=0.0)
 # stopped reaping entirely and a dead app kept accruing runtime until the
 # next unlock/resume snapshot.
 REAP_INTERVAL = get_env_float("TRACKER_REAP_INTERVAL", 30.0, minimum=1.0)
+# Windows that open mid-session and are never focused were only discovered
+# at startup/unlock/resume, so they had no `usage_log` row at all and their
+# time was never counted. Re-enumerate on a slow cadence (0 disables).
+SNAPSHOT_INTERVAL = get_env_float("TRACKER_SNAPSHOT_INTERVAL", 60.0, minimum=0.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -1496,6 +1500,7 @@ class PollSession:
         self.last_loop_ts = time.time()
         self.last_stats = time.time()
         self.last_reap = time.time()
+        self.last_snapshot = time.time()
         self.throttle = SampleThrottle(
             self._run_step, self._schedule_step, min_interval=SAMPLE_MIN_INTERVAL
         )
@@ -1611,7 +1616,16 @@ class PollSession:
 
         # Enumerate open windows last: a blocking GetAllWindows plus per-window
         # queries — every millisecond spent there is a focus change nobody saw.
-        if (gap or unlocking) and not self.collector.screen_locked:
+        # The periodic arm is what discovers windows that open in the
+        # background and are never focused; recovery markers stay exclusive
+        # to gap/unlock, where streams actually need bounding.
+        snapshot_due = (
+            SNAPSHOT_INTERVAL > 0
+            and now_ts - self.last_snapshot >= SNAPSHOT_INTERVAL
+        )
+        if snapshot_due:
+            self.last_snapshot = now_ts
+        if (gap or unlocking or snapshot_due) and not self.collector.screen_locked:
             self.collector.snapshot_open_windows(int(now_ts * 1000), recover=False)
 
         if self.heartbeat_interval > 0:
