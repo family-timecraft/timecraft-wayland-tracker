@@ -1200,18 +1200,46 @@ class SessionCollector:
                 self.conn.execute(TOUCH_INSTANCE_SQL, (ts, int(instance_id)))
         self.conn.commit()
 
-    def snapshot_open_windows(self, now: int | None = None) -> dict:
+    def recover_streams(self, now: int | None = None) -> int:
+        """Append ``recovery`` markers for streams left open (no D-Bus).
+
+        Split out of :meth:`snapshot_open_windows` so the loop can bound
+        streams *before* sampling — recovery markers written after a sample
+        would close a stream the sample just opened. Database only, so it is
+        cheap enough to run on every transition.
+        """
+        ts = int(now if now is not None else time.time())
+        recovered = 0
+        for row in self.conn.execute(
+            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
+        ).fetchall():
+            key = row[0]
+            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
+                mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
+                self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
+                recovered += 1
+        return recovered
+
+    def snapshot_open_windows(
+        self, now: int | None = None, recover: bool = True
+    ) -> dict:
         """Record all currently open windows as instances (no focus invented).
 
         Idempotent: re-running upserts by ``(pid, proc_start_time)`` and
         creates no duplicates. Appends one ``recovery`` marker per monitor
-        stream left open (e.g. after a crash) so downtime stays unbilled.
+        stream left open (e.g. after a crash) so downtime stays unbilled —
+        unless ``recover`` is False because the caller already did it.
+
+        This is the expensive half of the transition work: a blocking
+        ``GetAllWindows`` plus per-window queries, which is why the poll
+        loop runs it *after* the focus sample.
         """
         ts = int(now if now is not None else time.time())
+        recovered = self.recover_streams(ts) if recover else 0
         windows = get_all_windows()
         if not windows:
             logger.info("Snapshot: no windows returned")
-            return {"instances": 0, "recovered": 0}
+            return {"instances": 0, "recovered": recovered}
         # Reconcile first: processes from a previous boot (or exited while the
         # tracker was down) fail identity proof and are marked closed, so the
         # upsert below cannot attach new windows to stale rows.
@@ -1239,15 +1267,6 @@ class SessionCollector:
                 start, ts, self.username,
             )
             instances += 1
-        recovered = 0
-        for row in self.conn.execute(
-            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
-        ).fetchall():
-            key = row[0]
-            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
-                mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
-                self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
-                recovered += 1
         logger.info("Snapshot: instances=%s recovered_streams=%s", instances, recovered)
         return {"instances": instances, "recovered": recovered}
 
@@ -1505,20 +1524,24 @@ class PollSession:
 
     def step(self) -> None:
         now_ts = time.time()
-        if self.collector.check_suspend_gap(
+        gap = self.collector.check_suspend_gap(
             self.last_loop_ts, now_ts, self.suspend_threshold
-        ):
-            if not self.lock_cache.is_locked():
-                self.collector.on_resume_after_gap(now_ts)
-                self.collector.snapshot_open_windows(now_ts)
+        )
+        if gap:
             self.last_heartbeat = now_ts
         self.last_loop_ts = now_ts
 
         locked_now = self.lock_cache.is_locked()
+        unlocking = not locked_now and locked_now != self.collector.screen_locked
         if locked_now != self.collector.screen_locked:
             self.collector.on_lock_changed(locked_now)
-            if not locked_now:
-                self.collector.snapshot_open_windows()
+
+        # Bound streams first — database only, no D-Bus: recovery markers
+        # written after a sample would close the stream the sample just opened.
+        if gap and not locked_now:
+            self.collector.on_resume_after_gap(now_ts)
+        elif unlocking:
+            self.collector.recover_streams(now_ts)
 
         if not self.collector.screen_locked:
             try:
@@ -1538,6 +1561,11 @@ class PollSession:
                     app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
                     window_id=window_id,
                 )
+
+        # Enumerate open windows last: a blocking GetAllWindows plus per-window
+        # queries — every millisecond spent there is a focus change nobody saw.
+        if (gap or unlocking) and not self.collector.screen_locked:
+            self.collector.snapshot_open_windows(now_ts, recover=False)
 
         if self.heartbeat_interval > 0:
             now = time.time()
