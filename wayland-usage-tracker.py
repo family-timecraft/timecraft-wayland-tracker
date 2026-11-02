@@ -79,13 +79,25 @@ def get_env_path(var: str, default: str) -> str:
     return path
 
 
+def get_env_float(var: str, default: float, minimum: float = 0.0) -> float:
+    """Read a float env var; unusable values fall back to the default."""
+    raw = os.environ.get(var)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
 DB_PATH = get_env_path("TRACKER_DB_PATH", DEFAULT_DB_PATH)
 LOG_FILE = get_env_path("TRACKER_LOG_PATH", DEFAULT_LOG_PATH)
-POLL_INTERVAL = int(os.environ.get("TRACKER_POLL_INTERVAL", "2"))
+POLL_INTERVAL = get_env_float("TRACKER_POLL_INTERVAL", 2.0, minimum=0.001)
 HEARTBEAT_INTERVAL = int(os.environ.get("TRACKER_HEARTBEAT_INTERVAL", "10"))
-SUSPEND_GAP_THRESHOLD = int(
-    os.environ.get("TRACKER_SUSPEND_GAP_THRESHOLD", str(max(POLL_INTERVAL * 5, 30)))
-)
+SUSPEND_GAP_THRESHOLD = int(get_env_float(
+    "TRACKER_SUSPEND_GAP_THRESHOLD", max(POLL_INTERVAL * 5, 30)
+))
 DBUS_SERVICE_WAIT = int(os.environ.get("TRACKER_DBUS_WAIT", "30"))
 
 try:
@@ -1109,6 +1121,17 @@ def snapshot_open_windows(conn, username: str | None = None, now: int | None = N
 
 # === CLI / main loop ===
 
+def positive_float(value: str) -> float:
+    """argparse type: seconds, fractions allowed, must be greater than zero."""
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return number
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="TimeCraft Wayland session collector")
     parser.add_argument("--dev", action="store_true",
@@ -1122,7 +1145,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="logging verbosity (default: DEBUG in --dev mode, otherwise INFO)",
     )
-    parser.add_argument("--poll-interval", type=int, default=None)
+    parser.add_argument("--poll-interval", type=positive_float, default=None,
+                        help="seconds between fallback polls (fractions allowed)")
     parser.add_argument("--heartbeat-interval", type=int, default=None)
     parser.add_argument("--no-wait", action="store_true",
                         help="skip waiting for the D-Bus service at startup")
@@ -1157,7 +1181,7 @@ def setup_logging(
 # Minimum seconds between two signal-driven samples: a focus storm must not
 # turn into a ``Get()`` storm. Leading edge samples immediately, trailing edge
 # samples once after the burst, so the final state is never observed late.
-SAMPLE_MIN_INTERVAL = float(os.environ.get("TRACKER_SAMPLE_MIN_INTERVAL", "0.05"))
+SAMPLE_MIN_INTERVAL = get_env_float("TRACKER_SAMPLE_MIN_INTERVAL", 0.05, minimum=0.0)
 
 
 class SampleThrottle:
