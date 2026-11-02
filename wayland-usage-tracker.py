@@ -91,6 +91,19 @@ def get_env_float(var: str, default: float, minimum: float = 0.0) -> float:
     return value if value >= minimum else default
 
 
+def now_ms() -> int:
+    """Wall-clock **milliseconds** — the unit of ``focus_events.focus_time``.
+
+    Sub-second focus switches only survive if the timestamp can express
+    them: two switches inside one second currently produce 0 s segments
+    downstream. ``usage_log.start_time``/``last_seen`` deliberately stay in
+    seconds (session lifetime, read by dashboards), so collector ``now``
+    arguments are milliseconds and are narrowed with ``// 1000`` where they
+    reach a usage_log column.
+    """
+    return time.time_ns() // 1_000_000
+
+
 DB_PATH = get_env_path("TRACKER_DB_PATH", DEFAULT_DB_PATH)
 LOG_FILE = get_env_path("TRACKER_LOG_PATH", DEFAULT_LOG_PATH)
 POLL_INTERVAL = get_env_float("TRACKER_POLL_INTERVAL", 2.0, minimum=0.001)
@@ -296,8 +309,10 @@ def insert_instance(
 ) -> int:
     """Insert one application instance (runtime clock); return row id.
 
-    ``start_time`` and ``last_seen`` are initialized equal; ``last_seen``
-    advances only on positive liveness proof. Old DBs are not migrated.
+    ``start_time`` and ``last_seen`` are **epoch seconds** (session clock,
+    unlike the millisecond ``focus_events.focus_time``); they are initialized
+    equal and ``last_seen`` advances only on positive liveness proof. Old DBs
+    are not migrated.
     """
     cur = conn.execute(
         INSERT_INSTANCE_SQL,
@@ -350,6 +365,10 @@ def append_focus_event(
     window_id: int | None = None,
 ) -> int:
     """Append one focus/gap event (attention clock); return row id.
+
+    ``focus_time`` is **epoch milliseconds** (see :func:`now_ms`): sub-second
+    switches are only representable if the column can express them, and the
+    same-second case used to derive 0 s segments downstream.
 
     Writers only append; durations are derived by readers. Gap markers pass
     ``usage_log_id=None`` and ``app_name=None`` and are never tagged.
@@ -953,6 +972,11 @@ class SessionCollector:
     ``key -> {instance_id, app_id, app_name}``. Writers only append to
     ``focus_events``; attention is derived by readers. ``active_sessions``
     is kept as an alias for the focus map.
+
+    Clock: every ``now`` argument is epoch **milliseconds**
+    (:func:`now_ms`), which is what ``focus_events.focus_time`` stores;
+    ``usage_log.start_time``/``last_seen`` are seconds and are written as
+    ``now // 1000``.
     """
 
     def __init__(self, conn: sqlite3.Connection, username: str | None = None) -> None:
@@ -962,8 +986,8 @@ class SessionCollector:
         self.screen_locked = False
         self._open: dict[str, bool] = {}
         self._stream_monitors: dict[str, tuple] = {}
-        # Seconds timestamp of the last last_seen write (global throttle, see
-        # TOUCH_INTERVAL): steady-state repolls must not cost a write each.
+        # Millisecond timestamp of the last last_seen write (global throttle,
+        # see TOUCH_INTERVAL): steady-state repolls must not cost a write each.
         self._last_touch = 0
         # Sampling counters: reported by PollSession so a dropped focus
         # switch is visible instead of only inferable from the DB.
@@ -1034,8 +1058,12 @@ class SessionCollector:
         where sameness is ``(instance, title, window)``: same-title windows
         of one process (e.g. several gnome-terminal windows under one
         server pid) still split focus via ``window_id``.
+
+        ``now`` is **epoch milliseconds** (defaults to :func:`now_ms`):
+        it feeds ``focus_events.focus_time`` directly and is narrowed to
+        seconds for the ``usage_log`` columns.
         """
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
         self.samples += 1
         if app_id in IGNORE_APPS:
             app_id = None
@@ -1050,13 +1078,13 @@ class SessionCollector:
                 proc_start_time = get_proc_start_time(pid)
             inst = ensure_instance(
                 self.conn, app_id, app_name, pid, executable_path,
-                sandbox_type, proc_start_time, ts, self.username,
+                sandbox_type, proc_start_time, ts // 1000, self.username,
             )
             # ensure_instance already stamped start_time on insert; only nudge
             # last_seen at most once per TOUCH_INTERVAL (heartbeat does the
             # rest), so a steady-state repoll costs a SELECT, not a write.
-            if TOUCH_INTERVAL <= 0 or ts - self._last_touch >= TOUCH_INTERVAL:
-                touch_instance(self.conn, inst["instance_id"], ts)
+            if TOUCH_INTERVAL <= 0 or ts - self._last_touch >= TOUCH_INTERVAL * 1000:
+                touch_instance(self.conn, inst["instance_id"], ts // 1000)
                 self._last_touch = ts
             current = self.active_focus.get(key)
             if (
@@ -1110,7 +1138,8 @@ class SessionCollector:
                     self._close_stream(key, KIND_UNFOCUSED, ts)
 
     def on_lock_changed(self, locked: bool, now: int | None = None) -> None:
-        ts = int(now if now is not None else time.time())
+        """``now`` is wall-clock ms (see :func:`now_ms`); markers store it as-is."""
+        ts = int(now) if now is not None else now_ms()
         if locked == self.screen_locked:
             return
         self.screen_locked = locked
@@ -1123,8 +1152,11 @@ class SessionCollector:
             self._append_global(KIND_UNLOCKED, ts)
 
     def on_sleep(self, sleeping: bool, now: int | None = None) -> None:
-        """login1 PrepareForSleep: True bounds streams; False ends the gap."""
-        ts = int(now if now is not None else time.time())
+        """login1 PrepareForSleep: True bounds streams; False ends the gap.
+
+        ``now`` is wall-clock ms.
+        """
+        ts = int(now) if now is not None else now_ms()
         if sleeping:
             logger.warning("Sleep signal — bounding focus streams")
             for key in list(self.active_focus.keys()):
@@ -1142,7 +1174,7 @@ class SessionCollector:
                 "Suspend gap %.1fs > %ds; bounding focus streams",
                 now_ts - last_loop_ts, threshold,
             )
-            ts = int(now_ts)
+            ts = int(now_ts * 1000)  # markers are ms; gap math stays in seconds
             for key in list(self.active_focus.keys()):
                 self._close_stream(key, KIND_SUSPENDED, ts)
             self._append_global(KIND_SUSPENDED, ts)
@@ -1151,7 +1183,7 @@ class SessionCollector:
 
     def on_resume_after_gap(self, now: int | None = None) -> None:
         """End a suspend gap so downtime stays out of attention and screen time."""
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
         self._append_global(KIND_RESUMED, ts)
         for key in list(self._open.keys()):
             if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
@@ -1159,7 +1191,7 @@ class SessionCollector:
 
     def reap_dead_pids(self, focused_key: str | None = None, now: int | None = None) -> None:
         """Close open instances whose process identity no longer verifies."""
-        ts = int(now if now is not None else time.time())
+        ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -1175,7 +1207,7 @@ class SessionCollector:
 
     def reap_dead_instances(self, now: int | None = None) -> int:
         """Close all unverifiable open instances; return closed count."""
-        ts = int(now if now is not None else time.time())
+        ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -1189,8 +1221,12 @@ class SessionCollector:
         return closed
 
     def heartbeat(self, now: float) -> None:
-        """Advance ``last_seen`` for all verified-alive open instances."""
-        ts = int(now)
+        """Advance ``last_seen`` for all verified-alive open instances.
+
+        ``now`` is epoch **milliseconds** (collector clock); the column takes
+        seconds, hence the narrowing.
+        """
+        ts = int(now) // 1000
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -1207,8 +1243,10 @@ class SessionCollector:
         streams *before* sampling — recovery markers written after a sample
         would close a stream the sample just opened. Database only, so it is
         cheap enough to run on every transition.
+
+        ``now`` is epoch ms (marker unit).
         """
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
         recovered = 0
         for row in self.conn.execute(
             "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
@@ -1233,8 +1271,11 @@ class SessionCollector:
         This is the expensive half of the transition work: a blocking
         ``GetAllWindows`` plus per-window queries, which is why the poll
         loop runs it *after* the focus sample.
+
+        ``now`` is epoch ms (marker unit); it is narrowed to seconds for the
+        ``usage_log`` columns it touches.
         """
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
         recovered = self.recover_streams(ts) if recover else 0
         windows = get_all_windows()
         if not windows:
@@ -1264,7 +1305,7 @@ class SessionCollector:
             sandbox = determine_sandbox_type(exe, item.get("sandboxed_app_id"))
             ensure_instance(
                 self.conn, app_id, app_name, pid, exe, sandbox,
-                start, ts, self.username,
+                start, ts // 1000, self.username,
             )
             instances += 1
         logger.info("Snapshot: instances=%s recovered_streams=%s", instances, recovered)
@@ -1539,9 +1580,9 @@ class PollSession:
         # Bound streams first — database only, no D-Bus: recovery markers
         # written after a sample would close the stream the sample just opened.
         if gap and not locked_now:
-            self.collector.on_resume_after_gap(now_ts)
+            self.collector.on_resume_after_gap(int(now_ts * 1000))
         elif unlocking:
-            self.collector.recover_streams(now_ts)
+            self.collector.recover_streams(int(now_ts * 1000))
 
         if not self.collector.screen_locked:
             try:
@@ -1556,7 +1597,7 @@ class PollSession:
                 self.note_outage(now_ts)
             else:
                 self.note_recovery(now_ts)
-                now = int(time.time())
+                now = now_ms()
                 self.collector.observe(
                     app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
                     window_id=window_id,
@@ -1565,13 +1606,14 @@ class PollSession:
         # Enumerate open windows last: a blocking GetAllWindows plus per-window
         # queries — every millisecond spent there is a focus change nobody saw.
         if (gap or unlocking) and not self.collector.screen_locked:
-            self.collector.snapshot_open_windows(now_ts, recover=False)
+            self.collector.snapshot_open_windows(int(now_ts * 1000), recover=False)
 
         if self.heartbeat_interval > 0:
-            now = time.time()
+            now = time.time()  # cadence bookkeeping stays in seconds
             if now - self.last_heartbeat >= self.heartbeat_interval:
-                self.collector.heartbeat(now)
-                self.collector.reap_dead_instances(now)
+                stamp = now_ms()  # ...the collectors' clock is milliseconds
+                self.collector.heartbeat(stamp)
+                self.collector.reap_dead_instances(stamp)
                 self.last_heartbeat = now
 
         self.maybe_log_stats()
@@ -1592,7 +1634,7 @@ class PollSession:
             return
         if self.outage_bounded or now_ts - self.outage_since < OUTAGE_GRACE:
             return
-        ts = int(now_ts)
+        ts = int(now_ts * 1000)  # recovery marker is a focus_events row
         for key in list(self.collector.active_focus.keys()):
             self.collector._close_stream(key, KIND_RECOVERY, ts)
         self.outage_bounded = True
@@ -1627,7 +1669,7 @@ class PollSession:
         )
 
     def shutdown(self) -> None:
-        ts = int(time.time())
+        ts = now_ms()
         for key in list(self.collector.active_focus.keys()):
             self.collector._close_stream(key, KIND_SHUTDOWN, ts)
         append_focus_event(

@@ -260,9 +260,11 @@ def test_reap_dead_closes_instance_not_stream(collector, db_path):
 
 def test_heartbeat_repeatable_then_close(collector, db_path):
     own_pid = os.getpid()
-    collector.observe("app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1000)
-    collector.heartbeat(1005.0)
-    collector.heartbeat(1010.0)
+    # Collector clock is epoch ms; usage_log columns are seconds (div 1000).
+    collector.observe("app.A", "A", own_pid, None, "native", 0, "HDMI-1",
+                      now=1_000_000)
+    collector.heartbeat(1_005_000)
+    collector.heartbeat(1_010_000)
     rows = open_instances(db_path)
     assert rows[0][3] == 1010  # last_seen advances repeatedly (old bug frozen it)
     instance_id = collector.active_focus["id:0"]["instance_id"]
@@ -283,14 +285,17 @@ def test_touch_is_throttled_off_the_hot_path(
     monkeypatch.setattr(
         tracker_module, "touch_instance", lambda *args, **kwargs: writes.append(args)
     )
-    for ts in (1000, 1001, 1002, 1004):  # same window, inside the interval
+    # now is epoch ms; TOUCH_INTERVAL is seconds, hence the 5000 ms window.
+    for ts in (1_000_000, 1_000_001, 1_000_002, 1_000_004):  # same window
         collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
                           now=ts, window_id=1)
     assert len(writes) == 1  # only the first observation wrote
     collector.observe("app.A", "A", 100, None, "native", 0, "HDMI-1",
-                      now=1010, window_id=1)  # past TOUCH_INTERVAL
+                      now=1_010_000, window_id=1)  # 10 s later, past the interval
     assert len(writes) == 2
-    assert collector._last_touch == 1010
+    assert collector._last_touch == 1_010_000
+    # usage_log takes the narrowed value, not the millisecond stamp
+    assert writes[-1][2] == 1_010_000 // 1000
 
 
 def test_snapshot_inserts_instances_no_focus(collector, db_path, mock_bus):
