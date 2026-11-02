@@ -1154,6 +1154,69 @@ def setup_logging(
 
 # === Poll session + loop drivers ===
 
+# Minimum seconds between two signal-driven samples: a focus storm must not
+# turn into a ``Get()`` storm. Leading edge samples immediately, trailing edge
+# samples once after the burst, so the final state is never observed late.
+SAMPLE_MIN_INTERVAL = float(os.environ.get("TRACKER_SAMPLE_MIN_INTERVAL", "0.05"))
+
+
+class SampleThrottle:
+    """Coalesce signal bursts into non-overlapping, rate-limited samples.
+
+    Pure state machine: the driver injects ``schedule(delay, fn)`` (GLib idle
+    or timeout), which keeps it testable without a main loop.
+
+    * first request of a burst → sample now (leading edge);
+    * further requests while one is queued → folded into it;
+    * a request raised *during* a sample → one more sample afterwards
+      (trailing edge), so the state the signal announced is observed;
+    * consecutive samples are at least ``min_interval`` apart.
+    """
+
+    # Float noise on ``now - last_run`` must not turn a "time is up" into a
+    # sub-nanosecond reschedule loop (observed as a spinning idle source).
+    EPSILON = 1e-6
+
+    def __init__(
+        self,
+        sample,
+        schedule,
+        min_interval: float = SAMPLE_MIN_INTERVAL,
+        clock=time.monotonic,
+    ) -> None:
+        self._sample = sample
+        self._schedule = schedule
+        self._min = min_interval
+        self._clock = clock
+        self._pending = False
+        self._queued = False
+        self.last_run = float("-inf")
+        self.runs = 0
+
+    def request(self, *args, **kwargs) -> None:
+        self._pending = True
+        if not self._queued:
+            self._queued = True
+            self._schedule(0.0, self._drain)
+
+    def _drain(self) -> None:
+        self._queued = False
+        if not self._pending:
+            return
+        delay = self._min - (self._clock() - self.last_run)
+        if delay > self.EPSILON:
+            self._queued = True
+            self._schedule(delay, self._drain)
+            return
+        self._pending = False
+        self.last_run = self._clock()
+        self.runs += 1
+        self._sample()
+        if self._pending and not self._queued:  # raised during the sample
+            self._queued = True
+            self._schedule(0.0, self._drain)
+
+
 class PollSession:
     """One collector run: shared state, a single poll iteration, shutdown.
 
@@ -1190,6 +1253,9 @@ class PollSession:
         self.pending_recovery = False
         self.last_heartbeat = time.time()
         self.last_loop_ts = time.time()
+        self.throttle = SampleThrottle(
+            self._run_step, self._schedule_step, min_interval=SAMPLE_MIN_INTERVAL
+        )
 
     # -- driver control ---------------------------------------------------
 
@@ -1200,20 +1266,25 @@ class PollSession:
         self.wakeup.notify()
 
     def notify(self, *args, **kwargs) -> None:
-        """D-Bus signal target: ask the running driver for one immediate step.
+        """D-Bus signal target: ask the running driver for an immediate step.
 
-        Under GLib the step is queued as an idle source, so it never runs
-        re-entrantly inside a blocking D-Bus call; without GLib this degrades
-        to the coalescing wakeup flag of :class:`SignalWakeup`.
+        Under GLib the request goes through :class:`SampleThrottle`, which
+        folds bursts into a leading plus a trailing sample at a bounded rate;
+        steps are queued as idle sources so they never run re-entrantly inside
+        a blocking D-Bus call. Without GLib this degrades to the coalescing
+        wakeup flag of :class:`SignalWakeup`.
         """
-        if self.loop is not None:
-            GLib.idle_add(self._idle_step)
-        else:
+        if self.loop is None:
             self.wakeup.notify()
+        else:
+            self.throttle.request(*args, **kwargs)
 
-    def _idle_step(self) -> bool:
-        self._run_step()
-        return False  # one-shot idle source
+    def _schedule_step(self, delay: float, fn) -> None:
+        """Run ``fn`` on the GLib loop: now (idle) or after ``delay`` seconds."""
+        if delay <= 0:
+            GLib.idle_add(fn)
+        else:
+            GLib.timeout_add(max(1, int(delay * 1000)), fn)
 
     def _run_step(self) -> bool:
         """Run one iteration; False tells the driver to stop looping.
