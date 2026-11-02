@@ -112,6 +112,10 @@ TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
 # How often the sampling counters are summarised (DEBUG): this is the number
 # to watch when wondering whether fast switches are being dropped.
 STATS_LOG_INTERVAL = get_env_float("TRACKER_STATS_LOG_INTERVAL", 30.0, minimum=1.0)
+# Seconds a silent extension may keep its streams open before they are
+# bounded: short D-Bus blips must not fragment a focus segment, sustained
+# outages must not bill the previous app for time nobody measured.
+OUTAGE_GRACE = get_env_float("TRACKER_OUTAGE_GRACE", 5.0, minimum=0.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -605,14 +609,19 @@ class ScreenLockCache:
 
 
 def get_current_active_window() -> tuple:
-    """Return focused-window tuple or all-None sentinel on any failure."""
+    """Return ``(app_id, title, pid, exe, sandbox, mon, conn, window_id, ok)``.
+
+    ``ok`` separates the two all-None cases: the call succeeded and nothing
+    is focused (write an ``unfocused`` marker), versus the extension did not
+    answer (write nothing — an outage must not be billed as unfocused time).
+    """
     try:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
         data = json.loads(str(_iface_call(iface.Get)))
         if not data.get("focused"):
-            return None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, True
         app_id = data.get("app_id", "")
         title = data.get("title", "")
         pid = data.get("pid")
@@ -634,11 +643,13 @@ def get_current_active_window() -> tuple:
             monitor_id,
             monitor_connector,
             window_id,
+            True,
         )
-    except Exception:
-        if dbus is not None:
-            logger.debug("DBus extension unavailable (transient)", exc_info=True)
-        return None, None, None, None, None, None, None, None
+    except Exception as exc:
+        # No exc_info: this can fire on every poll during an outage, and the
+        # frames never change. The session logs one WARNING per episode.
+        logger.debug("DBus extension unavailable (transient): %s", exc)
+        return None, None, None, None, None, None, None, None, False
 
 
 def get_visible_windows() -> list:
@@ -1414,6 +1425,7 @@ class PollSession:
         self.loop = None  # set by run_glib; None => flag-based wakeup only
         self.fatal: BaseException | None = None
         self.outage_since: float | None = None
+        self.outage_bounded = False
         self.pending_recovery = False
         self.last_heartbeat = time.time()
         self.last_loop_ts = time.time()
@@ -1513,13 +1525,19 @@ class PollSession:
                 sample = get_current_active_window()
             except Exception:
                 logger.exception("Error in polling loop (inner)")
-                sample = (None,) * 8
-            app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id = sample
-            now = int(time.time())
-            self.collector.observe(
-                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
-                window_id=window_id,
-            )
+                sample = (None,) * 8 + (False,)
+            app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id, ok = sample
+            if not ok:
+                # Outage, not "nothing focused": observe() must not run, or
+                # every failed call would close the streams as unfocused.
+                self.note_outage(now_ts)
+            else:
+                self.note_recovery(now_ts)
+                now = int(time.time())
+                self.collector.observe(
+                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
+                    window_id=window_id,
+                )
 
         if self.heartbeat_interval > 0:
             now = time.time()
@@ -1529,6 +1547,41 @@ class PollSession:
                 self.last_heartbeat = now
 
         self.maybe_log_stats()
+
+    def note_outage(self, now_ts: float) -> None:
+        """Extension did not answer: hold streams open, then bound them.
+
+        Before this, a failing ``Get()`` produced an all-None sample and the
+        collector closed every stream as ``unfocused`` — downtime billed as
+        attention-free focus time, indistinguishable from a real idle desktop.
+        """
+        if self.outage_since is None:
+            self.outage_since = now_ts
+            self.outage_bounded = False
+            logger.warning(
+                "Focused-window extension unavailable; holding focus streams open"
+            )
+            return
+        if self.outage_bounded or now_ts - self.outage_since < OUTAGE_GRACE:
+            return
+        ts = int(now_ts)
+        for key in list(self.collector.active_focus.keys()):
+            self.collector._close_stream(key, KIND_RECOVERY, ts)
+        self.outage_bounded = True
+        logger.warning(
+            "Extension silent for %.1fs; bounded open streams with recovery markers",
+            now_ts - self.outage_since,
+        )
+
+    def note_recovery(self, now_ts: float) -> None:
+        if self.outage_since is None:
+            return
+        logger.info(
+            "Focused-window extension back after %.0fs; resuming focus accounting",
+            now_ts - self.outage_since,
+        )
+        self.outage_since = None
+        self.outage_bounded = False
 
     def maybe_log_stats(self) -> None:
         """Periodic DEBUG summary: is sampling happening, is focus recorded?"""
