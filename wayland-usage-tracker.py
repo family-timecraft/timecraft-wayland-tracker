@@ -129,6 +129,11 @@ STATS_LOG_INTERVAL = get_env_float("TRACKER_STATS_LOG_INTERVAL", 30.0, minimum=1
 # bounded: short D-Bus blips must not fragment a focus segment, sustained
 # outages must not bill the previous app for time nobody measured.
 OUTAGE_GRACE = get_env_float("TRACKER_OUTAGE_GRACE", 5.0, minimum=0.0)
+# Dead instances must be reaped on their own cadence: it used to piggyback
+# on the heartbeat, so TRACKER_HEARTBEAT_INTERVAL=0 (the shipped unit)
+# stopped reaping entirely and a dead app kept accruing runtime until the
+# next unlock/resume snapshot.
+REAP_INTERVAL = get_env_float("TRACKER_REAP_INTERVAL", 30.0, minimum=1.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -1490,6 +1495,7 @@ class PollSession:
         self.last_heartbeat = time.time()
         self.last_loop_ts = time.time()
         self.last_stats = time.time()
+        self.last_reap = time.time()
         self.throttle = SampleThrottle(
             self._run_step, self._schedule_step, min_interval=SAMPLE_MIN_INTERVAL
         )
@@ -1611,10 +1617,16 @@ class PollSession:
         if self.heartbeat_interval > 0:
             now = time.time()  # cadence bookkeeping stays in seconds
             if now - self.last_heartbeat >= self.heartbeat_interval:
-                stamp = now_ms()  # ...the collectors' clock is milliseconds
-                self.collector.heartbeat(stamp)
-                self.collector.reap_dead_instances(stamp)
+                self.collector.heartbeat(now_ms())
                 self.last_heartbeat = now
+
+        # Reap is independent of the heartbeat (see REAP_INTERVAL): an open
+        # row is billed to `now` by every reader, so a dead process that is
+        # never closed keeps counting forever.
+        now = time.time()
+        if now - self.last_reap >= REAP_INTERVAL:
+            self.last_reap = now
+            self.collector.reap_dead_instances(now_ms())
 
         self.maybe_log_stats()
 
