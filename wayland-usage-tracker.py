@@ -43,6 +43,27 @@ except Exception:  # pragma: no cover - headless CI has no dbus mainloop
     dbus = None  # type: ignore[assignment]
     DBusGMainLoop = None  # type: ignore[assignment]
 
+# GLib is loaded lazily: poll-only runs (headless CI, --no-subscribe) must not
+# pay its RSS cost, and the import order keeps ``import tracker`` working in
+# environments without PyGObject.
+GLib = None  # type: ignore[assignment]
+_GLIB_STATE = "untried"  # untried | loaded | missing
+
+
+def load_glib():
+    """Import GLib once; returns the module or None (poll-only fallback)."""
+    global GLib, _GLIB_STATE
+    if _GLIB_STATE == "untried":
+        try:
+            from gi.repository import GLib as _glib
+        except Exception:  # pragma: no cover - no PyGObject installed
+            _GLIB_STATE = "missing"
+        else:
+            GLib = _glib
+            _GLIB_STATE = "loaded"
+    return GLib
+
+
 import json
 
 # === Configuration ===
@@ -58,14 +79,65 @@ def get_env_path(var: str, default: str) -> str:
     return path
 
 
+def get_env_float(var: str, default: float, minimum: float = 0.0) -> float:
+    """Read a float env var; unusable values fall back to the default."""
+    raw = os.environ.get(var)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def now_ms() -> int:
+    """Wall-clock **milliseconds** — the unit of ``focus_events.focus_time``.
+
+    Sub-second focus switches only survive if the timestamp can express
+    them: two switches inside one second currently produce 0 s segments
+    downstream. ``usage_log.start_time``/``last_seen`` deliberately stay in
+    seconds (session lifetime, read by dashboards), so collector ``now``
+    arguments are milliseconds and are narrowed with ``// 1000`` where they
+    reach a usage_log column.
+    """
+    return time.time_ns() // 1_000_000
+
+
 DB_PATH = get_env_path("TRACKER_DB_PATH", DEFAULT_DB_PATH)
 LOG_FILE = get_env_path("TRACKER_LOG_PATH", DEFAULT_LOG_PATH)
-POLL_INTERVAL = int(os.environ.get("TRACKER_POLL_INTERVAL", "2"))
+POLL_INTERVAL = get_env_float("TRACKER_POLL_INTERVAL", 2.0, minimum=0.001)
 HEARTBEAT_INTERVAL = int(os.environ.get("TRACKER_HEARTBEAT_INTERVAL", "10"))
-SUSPEND_GAP_THRESHOLD = int(
-    os.environ.get("TRACKER_SUSPEND_GAP_THRESHOLD", str(max(POLL_INTERVAL * 5, 30)))
-)
+SUSPEND_GAP_THRESHOLD = int(get_env_float(
+    "TRACKER_SUSPEND_GAP_THRESHOLD", max(POLL_INTERVAL * 5, 30)
+))
 DBUS_SERVICE_WAIT = int(os.environ.get("TRACKER_DBUS_WAIT", "30"))
+# dbus-python defaults to 25 s per blocking call; three calls per iteration
+# made one stalled service cost minutes of focus coverage.
+DBUS_CALL_TIMEOUT = get_env_float("TRACKER_DBUS_CALL_TIMEOUT", 2.0, minimum=0.1)
+# Lock-state caching: how long a probe result stays fresh, and how long a
+# service that errored is skipped before it is tried again.
+LOCK_CACHE_TTL = get_env_float("TRACKER_LOCK_TTL", 1.0, minimum=0.0)
+LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
+# last_seen freshness: the heartbeat is the authority, observe() only nudges
+# it — one write per interval instead of one per poll iteration.
+TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
+# How often the sampling counters are summarised (DEBUG): this is the number
+# to watch when wondering whether fast switches are being dropped.
+STATS_LOG_INTERVAL = get_env_float("TRACKER_STATS_LOG_INTERVAL", 30.0, minimum=1.0)
+# Seconds a silent extension may keep its streams open before they are
+# bounded: short D-Bus blips must not fragment a focus segment, sustained
+# outages must not bill the previous app for time nobody measured.
+OUTAGE_GRACE = get_env_float("TRACKER_OUTAGE_GRACE", 5.0, minimum=0.0)
+# Dead instances must be reaped on their own cadence: it used to piggyback
+# on the heartbeat, so TRACKER_HEARTBEAT_INTERVAL=0 (the shipped unit)
+# stopped reaping entirely and a dead app kept accruing runtime until the
+# next unlock/resume snapshot.
+REAP_INTERVAL = get_env_float("TRACKER_REAP_INTERVAL", 30.0, minimum=1.0)
+# Windows that open mid-session and are never focused were only discovered
+# at startup/unlock/resume, so they had no `usage_log` row at all and their
+# time was never counted. Re-enumerate on a slow cadence (0 disables).
+SNAPSHOT_INTERVAL = get_env_float("TRACKER_SNAPSHOT_INTERVAL", 60.0, minimum=0.0)
 
 try:
     CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -246,8 +318,10 @@ def insert_instance(
 ) -> int:
     """Insert one application instance (runtime clock); return row id.
 
-    ``start_time`` and ``last_seen`` are initialized equal; ``last_seen``
-    advances only on positive liveness proof. Old DBs are not migrated.
+    ``start_time`` and ``last_seen`` are **epoch seconds** (session clock,
+    unlike the millisecond ``focus_events.focus_time``); they are initialized
+    equal and ``last_seen`` advances only on positive liveness proof. Old DBs
+    are not migrated.
     """
     cur = conn.execute(
         INSERT_INSTANCE_SQL,
@@ -300,6 +374,10 @@ def append_focus_event(
     window_id: int | None = None,
 ) -> int:
     """Append one focus/gap event (attention clock); return row id.
+
+    ``focus_time`` is **epoch milliseconds** (see :func:`now_ms`): sub-second
+    switches are only representable if the column can express them, and the
+    same-second case used to derive 0 s segments downstream.
 
     Writers only append; durations are derived by readers. Gap markers pass
     ``usage_log_id=None`` and ``app_name=None`` and are never tagged.
@@ -395,6 +473,18 @@ def determine_sandbox_type(
 
 # === D-Bus access (poll path; each failure returns a sentinel, never raises) ===
 
+def _iface_call(func, *args, timeout: float = DBUS_CALL_TIMEOUT):
+    """Invoke a D-Bus proxy method with a bounded timeout.
+
+    dbus-python waits up to 25 s by default. Test doubles that take no
+    keyword arguments fall back to the plain call.
+    """
+    try:
+        return func(*args, timeout=timeout)
+    except TypeError:
+        return func(*args)
+
+
 def _session_bus():  # pragma: no cover - requires live session bus
     if dbus is None:
         raise RuntimeError("dbus module unavailable")
@@ -406,14 +496,24 @@ def _session_bus():  # pragma: no cover - requires live session bus
     return dbus.SessionBus()
 
 
-def wait_for_dbus_service(timeout: int = DBUS_SERVICE_WAIT) -> bool:
+def wait_for_dbus_service(
+    timeout: int = DBUS_SERVICE_WAIT, stop: "callable | None" = None  # type: ignore[valid-type]
+) -> bool:
+    """Wait for the extension to answer; ``stop()`` aborts the wait early.
+
+    Without ``stop``, a Ctrl-C during startup still waited out the full
+    timeout because the wait loop never observed the stop flag.
+    """
     start = time.time()
     while time.time() - start < timeout:
+        if stop is not None and stop():
+            logger.debug("Startup wait aborted by stop request")
+            return False
         try:
             bus = _session_bus()
             proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
             iface = dbus.Interface(proxy, FOCUSED_IFACE)
-            json.loads(str(iface.Get()))
+            json.loads(str(_iface_call(iface.Get)))
             logger.info("D-Bus service found and responding")
             return True
         except Exception as e:
@@ -423,39 +523,133 @@ def wait_for_dbus_service(timeout: int = DBUS_SERVICE_WAIT) -> bool:
     return False
 
 
-def is_screen_locked() -> bool:
-    """Poll ScreenSaver state; unknown service means unlocked (sentinel False)."""
+LOCK_SERVICES = (
+    ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
+    (
+        "org.freedesktop.ScreenSaver",
+        "/org/freedesktop/ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+    ),
+)
+
+
+def probe_screen_lock(
+    preferred: str | None = None, skip: "set[str] | None" = None  # type: ignore[valid-type]
+) -> tuple[bool, str | None, list[str]]:
+    """Poll ScreenSaver state.
+
+    Returns ``(locked, answering service, services that errored)``. An unknown
+    service still means unlocked (sentinel False); ``preferred`` is tried
+    first so a known-good answer costs one round-trip instead of two, and
+    ``skip`` lets the caller drop services that just failed.
+    """
     if dbus is None:
-        return False
-    for service, path, iface in (
-        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
-        (
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-        ),
-    ):
+        return False, None, []
+    services = LOCK_SERVICES
+    if preferred:
+        services = tuple(s for s in services if s[0] == preferred) + tuple(
+            s for s in services if s[0] != preferred
+        )
+    failed: list[str] = []
+    for service, path, iface_name in services:
+        if skip and service in skip:
+            logger.debug(
+                "is_screen_locked: service=%s skipped (recent failure)", service
+            )
+            continue
         try:
             bus = _session_bus()
             proxy = bus.get_object(service, path)
-            active = bool(dbus.Interface(proxy, iface).GetActive())
+            active = bool(_iface_call(dbus.Interface(proxy, iface_name).GetActive))
             logger.debug("is_screen_locked: service=%s GetActive()=%s", service, active)
-            return active
+            return active, service, failed
         except Exception as e:
             logger.debug("is_screen_locked: service=%s unavailable: %s", service, e)
-            continue
-    return False
+            failed.append(service)
+    return False, None, failed
+
+
+def is_screen_locked() -> bool:
+    """Poll ScreenSaver state; unknown service means unlocked (sentinel False)."""
+    return probe_screen_lock()[0]
+
+
+class ScreenLockCache:
+    """TTL + sticky service preference so the hot loop stops re-probing.
+
+    One ``is_screen_locked()`` call costs up to two blocking round-trips, one
+    of them to a service that may never answer. The cache keeps the last
+    result for ``ttl`` seconds, skips services that just errored for
+    ``unhealthy_ttl`` seconds, and — when nothing answers at all — stops
+    asking for ``unhealthy_ttl`` instead of once per poll.
+    """
+
+    def __init__(
+        self,
+        ttl: float = LOCK_CACHE_TTL,
+        unhealthy_ttl: float = LOCK_PROBE_TTL,
+        clock=time.monotonic,
+    ) -> None:
+        self._ttl = ttl
+        self._unhealthy_ttl = unhealthy_ttl
+        self._clock = clock
+        self._value = False
+        self._next_probe = float("-inf")
+        self._preferred: str | None = None
+        self._unhealthy_until: dict[str, float] = {}
+        self.probes = 0
+        self.hits = 0
+
+    def is_locked(self) -> bool:
+        now = self._clock()
+        if now < self._next_probe:
+            self.hits += 1
+            return self._value
+        self.probes += 1
+        self._unhealthy_until = {
+            name: until
+            for name, until in self._unhealthy_until.items()
+            if until > now
+        }
+        locked, service, failed = probe_screen_lock(
+            preferred=self._preferred, skip=set(self._unhealthy_until)
+        )
+        for name in failed:
+            self._unhealthy_until[name] = now + self._unhealthy_ttl
+        if service is None:
+            # Nothing answered: keep the unlocked sentinel, stop asking.
+            self._next_probe = now + self._unhealthy_ttl
+        else:
+            self._preferred = service
+            self._next_probe = now + self._ttl
+        self._value = locked
+        return locked
+
+    def set(self, locked: bool) -> None:
+        """Adopt a signal-delivered value as fresh.
+
+        Without this the cached probe would disagree with the value the
+        ``ActiveChanged`` signal just applied, and the next poll would flip
+        the lock state back — visible as lock/unlock flapping.
+        """
+        self._value = bool(locked)
+        self._next_probe = self._clock() + self._ttl
 
 
 def get_current_active_window() -> tuple:
-    """Return focused-window tuple or all-None sentinel on any failure."""
+    """Return ``(app_id, title, pid, exe, sandbox, mon, conn, window_id, ok)``.
+
+    ``ok`` separates the two all-None cases: the call succeeded and nothing
+    is focused (write an ``unfocused`` marker), versus the extension did not
+    answer (write nothing — an outage must not be billed as unfocused time).
+    """
     try:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.Get()))
+        data = json.loads(str(_iface_call(iface.Get)))
         if not data.get("focused"):
-            return None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, True
         app_id = data.get("app_id", "")
         title = data.get("title", "")
         pid = data.get("pid")
@@ -477,11 +671,13 @@ def get_current_active_window() -> tuple:
             monitor_id,
             monitor_connector,
             window_id,
+            True,
         )
-    except Exception:
-        if dbus is not None:
-            logger.debug("DBus extension unavailable (transient)", exc_info=True)
-        return None, None, None, None, None, None, None, None
+    except Exception as exc:
+        # No exc_info: this can fire on every poll during an outage, and the
+        # frames never change. The session logs one WARNING per episode.
+        logger.debug("DBus extension unavailable (transient): %s", exc)
+        return None, None, None, None, None, None, None, None, False
 
 
 def get_visible_windows() -> list:
@@ -490,7 +686,7 @@ def get_visible_windows() -> list:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.GetVisibleWindows()))
+        data = json.loads(str(_iface_call(iface.GetVisibleWindows)))
         if not isinstance(data, list):
             return []
         return data
@@ -510,7 +706,7 @@ def get_all_windows() -> list:
         bus = _session_bus()
         proxy = bus.get_object(FOCUSED_BUS_NAME, FOCUSED_OBJECT_PATH)
         iface = dbus.Interface(proxy, FOCUSED_IFACE)
-        data = json.loads(str(iface.GetAllWindows()))
+        data = json.loads(str(_iface_call(iface.GetAllWindows)))
         if not isinstance(data, list):
             return []
         return data
@@ -785,6 +981,11 @@ class SessionCollector:
     ``key -> {instance_id, app_id, app_name}``. Writers only append to
     ``focus_events``; attention is derived by readers. ``active_sessions``
     is kept as an alias for the focus map.
+
+    Clock: every ``now`` argument is epoch **milliseconds**
+    (:func:`now_ms`), which is what ``focus_events.focus_time`` stores;
+    ``usage_log.start_time``/``last_seen`` are seconds and are written as
+    ``now // 1000``.
     """
 
     def __init__(self, conn: sqlite3.Connection, username: str | None = None) -> None:
@@ -794,6 +995,14 @@ class SessionCollector:
         self.screen_locked = False
         self._open: dict[str, bool] = {}
         self._stream_monitors: dict[str, tuple] = {}
+        # Millisecond timestamp of the last last_seen write (global throttle,
+        # see TOUCH_INTERVAL): steady-state repolls must not cost a write each.
+        self._last_touch = 0
+        # Sampling counters: reported by PollSession so a dropped focus
+        # switch is visible instead of only inferable from the DB.
+        self.samples = 0
+        self.focus_rows = 0
+        self.duplicates = 0
 
     @property
     def active_sessions(self) -> dict[str, dict]:
@@ -858,8 +1067,13 @@ class SessionCollector:
         where sameness is ``(instance, title, window)``: same-title windows
         of one process (e.g. several gnome-terminal windows under one
         server pid) still split focus via ``window_id``.
+
+        ``now`` is **epoch milliseconds** (defaults to :func:`now_ms`):
+        it feeds ``focus_events.focus_time`` directly and is narrowed to
+        seconds for the ``usage_log`` columns.
         """
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
+        self.samples += 1
         if app_id in IGNORE_APPS:
             app_id = None
             app_name = None
@@ -873,9 +1087,14 @@ class SessionCollector:
                 proc_start_time = get_proc_start_time(pid)
             inst = ensure_instance(
                 self.conn, app_id, app_name, pid, executable_path,
-                sandbox_type, proc_start_time, ts, self.username,
+                sandbox_type, proc_start_time, ts // 1000, self.username,
             )
-            touch_instance(self.conn, inst["instance_id"], ts)
+            # ensure_instance already stamped start_time on insert; only nudge
+            # last_seen at most once per TOUCH_INTERVAL (heartbeat does the
+            # rest), so a steady-state repoll costs a SELECT, not a write.
+            if TOUCH_INTERVAL <= 0 or ts - self._last_touch >= TOUCH_INTERVAL * 1000:
+                touch_instance(self.conn, inst["instance_id"], ts // 1000)
+                self._last_touch = ts
             current = self.active_focus.get(key)
             if (
                 current
@@ -884,11 +1103,19 @@ class SessionCollector:
                 and current.get("window_id") == window_id
                 and self._stream_is_open(key)
             ):
+                # Steady state: the dominant path, and the one that looks like
+                # "no focus events" in a log unless it says otherwise.
+                self.duplicates += 1
+                logger.debug(
+                    "Focus unchanged: %s (%s) [monitor %s]",
+                    app_id, app_name, key,
+                )
                 return  # same window repoll: no new event
             append_focus_event(
                 self.conn, inst["instance_id"], app_name, monitor_id,
                 monitor_connector, key, KIND_FOCUS, ts, window_id,
             )
+            self.focus_rows += 1
             self._mark_open(key, True)
             self._stream_monitors[key] = (monitor_id, monitor_connector)
             self.active_focus[key] = {
@@ -908,6 +1135,10 @@ class SessionCollector:
                 app_id, app_name, inst["instance_id"], key,
             )
         else:
+            logger.debug(
+                "No focused window (monitor=%s, connector=%s)",
+                monitor_id, monitor_connector,
+            )
             if monitor_id is not None or monitor_connector:
                 key = monitor_key(monitor_id, monitor_connector)
                 self._close_stream(key, KIND_UNFOCUSED, ts)
@@ -916,7 +1147,8 @@ class SessionCollector:
                     self._close_stream(key, KIND_UNFOCUSED, ts)
 
     def on_lock_changed(self, locked: bool, now: int | None = None) -> None:
-        ts = int(now if now is not None else time.time())
+        """``now`` is wall-clock ms (see :func:`now_ms`); markers store it as-is."""
+        ts = int(now) if now is not None else now_ms()
         if locked == self.screen_locked:
             return
         self.screen_locked = locked
@@ -929,8 +1161,11 @@ class SessionCollector:
             self._append_global(KIND_UNLOCKED, ts)
 
     def on_sleep(self, sleeping: bool, now: int | None = None) -> None:
-        """login1 PrepareForSleep: True bounds streams; False ends the gap."""
-        ts = int(now if now is not None else time.time())
+        """login1 PrepareForSleep: True bounds streams; False ends the gap.
+
+        ``now`` is wall-clock ms.
+        """
+        ts = int(now) if now is not None else now_ms()
         if sleeping:
             logger.warning("Sleep signal — bounding focus streams")
             for key in list(self.active_focus.keys()):
@@ -948,7 +1183,7 @@ class SessionCollector:
                 "Suspend gap %.1fs > %ds; bounding focus streams",
                 now_ts - last_loop_ts, threshold,
             )
-            ts = int(now_ts)
+            ts = int(now_ts * 1000)  # markers are ms; gap math stays in seconds
             for key in list(self.active_focus.keys()):
                 self._close_stream(key, KIND_SUSPENDED, ts)
             self._append_global(KIND_SUSPENDED, ts)
@@ -957,7 +1192,7 @@ class SessionCollector:
 
     def on_resume_after_gap(self, now: int | None = None) -> None:
         """End a suspend gap so downtime stays out of attention and screen time."""
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
         self._append_global(KIND_RESUMED, ts)
         for key in list(self._open.keys()):
             if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
@@ -965,7 +1200,7 @@ class SessionCollector:
 
     def reap_dead_pids(self, focused_key: str | None = None, now: int | None = None) -> None:
         """Close open instances whose process identity no longer verifies."""
-        ts = int(now if now is not None else time.time())
+        ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -981,7 +1216,7 @@ class SessionCollector:
 
     def reap_dead_instances(self, now: int | None = None) -> int:
         """Close all unverifiable open instances; return closed count."""
-        ts = int(now if now is not None else time.time())
+        ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -995,8 +1230,12 @@ class SessionCollector:
         return closed
 
     def heartbeat(self, now: float) -> None:
-        """Advance ``last_seen`` for all verified-alive open instances."""
-        ts = int(now)
+        """Advance ``last_seen`` for all verified-alive open instances.
+
+        ``now`` is epoch **milliseconds** (collector clock); the column takes
+        seconds, hence the narrowing.
+        """
+        ts = int(now) // 1000
         rows = self.conn.execute(
             "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
             " WHERE is_closed = 0"
@@ -1006,18 +1245,51 @@ class SessionCollector:
                 self.conn.execute(TOUCH_INSTANCE_SQL, (ts, int(instance_id)))
         self.conn.commit()
 
-    def snapshot_open_windows(self, now: int | None = None) -> dict:
+    def recover_streams(self, now: int | None = None) -> int:
+        """Append ``recovery`` markers for streams left open (no D-Bus).
+
+        Split out of :meth:`snapshot_open_windows` so the loop can bound
+        streams *before* sampling — recovery markers written after a sample
+        would close a stream the sample just opened. Database only, so it is
+        cheap enough to run on every transition.
+
+        ``now`` is epoch ms (marker unit).
+        """
+        ts = int(now) if now is not None else now_ms()
+        recovered = 0
+        for row in self.conn.execute(
+            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
+        ).fetchall():
+            key = row[0]
+            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
+                mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
+                self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
+                recovered += 1
+        return recovered
+
+    def snapshot_open_windows(
+        self, now: int | None = None, recover: bool = True
+    ) -> dict:
         """Record all currently open windows as instances (no focus invented).
 
         Idempotent: re-running upserts by ``(pid, proc_start_time)`` and
         creates no duplicates. Appends one ``recovery`` marker per monitor
-        stream left open (e.g. after a crash) so downtime stays unbilled.
+        stream left open (e.g. after a crash) so downtime stays unbilled —
+        unless ``recover`` is False because the caller already did it.
+
+        This is the expensive half of the transition work: a blocking
+        ``GetAllWindows`` plus per-window queries, which is why the poll
+        loop runs it *after* the focus sample.
+
+        ``now`` is epoch ms (marker unit); it is narrowed to seconds for the
+        ``usage_log`` columns it touches.
         """
-        ts = int(now if now is not None else time.time())
+        ts = int(now) if now is not None else now_ms()
+        recovered = self.recover_streams(ts) if recover else 0
         windows = get_all_windows()
         if not windows:
             logger.info("Snapshot: no windows returned")
-            return {"instances": 0, "recovered": 0}
+            return {"instances": 0, "recovered": recovered}
         # Reconcile first: processes from a previous boot (or exited while the
         # tracker was down) fail identity proof and are marked closed, so the
         # upsert below cannot attach new windows to stale rows.
@@ -1042,18 +1314,9 @@ class SessionCollector:
             sandbox = determine_sandbox_type(exe, item.get("sandboxed_app_id"))
             ensure_instance(
                 self.conn, app_id, app_name, pid, exe, sandbox,
-                start, ts, self.username,
+                start, ts // 1000, self.username,
             )
             instances += 1
-        recovered = 0
-        for row in self.conn.execute(
-            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
-        ).fetchall():
-            key = row[0]
-            if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
-                mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
-                self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
-                recovered += 1
         logger.info("Snapshot: instances=%s recovered_streams=%s", instances, recovered)
         return {"instances": instances, "recovered": recovered}
 
@@ -1078,6 +1341,17 @@ def snapshot_open_windows(conn, username: str | None = None, now: int | None = N
 
 # === CLI / main loop ===
 
+def positive_float(value: str) -> float:
+    """argparse type: seconds, fractions allowed, must be greater than zero."""
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return number
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="TimeCraft Wayland session collector")
     parser.add_argument("--dev", action="store_true",
@@ -1091,7 +1365,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="logging verbosity (default: DEBUG in --dev mode, otherwise INFO)",
     )
-    parser.add_argument("--poll-interval", type=int, default=None)
+    parser.add_argument("--poll-interval", type=positive_float, default=None,
+                        help="seconds between fallback polls (fractions allowed)")
     parser.add_argument("--heartbeat-interval", type=int, default=None)
     parser.add_argument("--no-wait", action="store_true",
                         help="skip waiting for the D-Bus service at startup")
@@ -1121,6 +1396,362 @@ def setup_logging(
         )
 
 
+# === Poll session + loop drivers ===
+
+# Minimum seconds between two signal-driven samples: a focus storm must not
+# turn into a ``Get()`` storm. Leading edge samples immediately, trailing edge
+# samples once after the burst, so the final state is never observed late.
+SAMPLE_MIN_INTERVAL = get_env_float("TRACKER_SAMPLE_MIN_INTERVAL", 0.05, minimum=0.0)
+
+
+class SampleThrottle:
+    """Coalesce signal bursts into non-overlapping, rate-limited samples.
+
+    Pure state machine: the driver injects ``schedule(delay, fn)`` (GLib idle
+    or timeout), which keeps it testable without a main loop.
+
+    * first request of a burst → sample now (leading edge);
+    * further requests while one is queued → folded into it;
+    * a request raised *during* a sample → one more sample afterwards
+      (trailing edge), so the state the signal announced is observed;
+    * consecutive samples are at least ``min_interval`` apart.
+    """
+
+    # Float noise on ``now - last_run`` must not turn a "time is up" into a
+    # sub-nanosecond reschedule loop (observed as a spinning idle source).
+    EPSILON = 1e-6
+
+    def __init__(
+        self,
+        sample,
+        schedule,
+        min_interval: float = SAMPLE_MIN_INTERVAL,
+        clock=time.monotonic,
+    ) -> None:
+        self._sample = sample
+        self._schedule = schedule
+        self._min = min_interval
+        self._clock = clock
+        self._pending = False
+        self._queued = False
+        self.last_run = float("-inf")
+        self.runs = 0
+
+    def request(self, *args, **kwargs) -> None:
+        self._pending = True
+        if not self._queued:
+            self._queued = True
+            self._schedule(0.0, self._drain)
+
+    def _drain(self) -> None:
+        self._queued = False
+        if not self._pending:
+            return
+        delay = self._min - (self._clock() - self.last_run)
+        if delay > self.EPSILON:
+            self._queued = True
+            self._schedule(delay, self._drain)
+            return
+        self._pending = False
+        self.last_run = self._clock()
+        self.runs += 1
+        self._sample()
+        if self._pending and not self._queued:  # raised during the sample
+            self._queued = True
+            self._schedule(0.0, self._drain)
+
+
+class PollSession:
+    """One collector run: shared state, a single poll iteration, shutdown.
+
+    Two drivers run it:
+
+    * :func:`run_glib` (preferred) — one GLib main loop drives both the poll
+      timer *and* D-Bus signal dispatch, so ``FocusChanged`` can trigger an
+      immediate sample instead of waiting out the poll timeout. Without a
+      running loop the subscription registered by ``subscribe_focus_changed``
+      never fires: dbus-python only invokes receivers from the GLib context.
+    * :func:`run_blocking` — fallback for environments without GLib, where the
+      wakeup flag can never be raised and only the poll timer fires.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        collector: SessionCollector,
+        poll_interval: float,
+        heartbeat_interval: float,
+        suspend_threshold: int,
+    ) -> None:
+        self.conn = conn
+        self.collector = collector
+        self.poll_interval = poll_interval
+        self.heartbeat_interval = heartbeat_interval
+        self.suspend_threshold = suspend_threshold
+        self.stop = threading.Event()
+        self.wakeup = SignalWakeup()
+        self.lock_cache = ScreenLockCache()
+        self.loop = None  # set by run_glib; None => flag-based wakeup only
+        self.fatal: BaseException | None = None
+        self.outage_since: float | None = None
+        self.outage_bounded = False
+        self.pending_recovery = False
+        self.last_heartbeat = time.time()
+        self.last_loop_ts = time.time()
+        self.last_stats = time.time()
+        self.last_reap = time.time()
+        self.last_snapshot = time.time()
+        self.throttle = SampleThrottle(
+            self._run_step, self._schedule_step, min_interval=SAMPLE_MIN_INTERVAL
+        )
+
+    # -- driver control ---------------------------------------------------
+
+    def request_stop(self, signum=None, frame=None) -> None:
+        if signum is not None:
+            logger.info("Signal %s received; shutting down", signum)
+        self.stop.set()
+        self.wakeup.notify()
+
+    def notify(self, *args, **kwargs) -> None:
+        """D-Bus signal target: ask the running driver for an immediate step.
+
+        Under GLib the request goes through :class:`SampleThrottle`, which
+        folds bursts into a leading plus a trailing sample at a bounded rate;
+        steps are queued as idle sources so they never run re-entrantly inside
+        a blocking D-Bus call. Without GLib this degrades to the coalescing
+        wakeup flag of :class:`SignalWakeup`.
+        """
+        if self.loop is None:
+            self.wakeup.notify()
+        else:
+            self.throttle.request(*args, **kwargs)
+
+    def _schedule_step(self, delay: float, fn) -> None:
+        """Run ``fn`` on the GLib loop: now (idle) or after ``delay`` seconds."""
+        if delay <= 0:
+            GLib.idle_add(fn)
+        else:
+            GLib.timeout_add(max(1, int(delay * 1000)), fn)
+
+    def _run_step(self) -> bool:
+        """Run one iteration; False tells the driver to stop looping.
+
+        Every escape route is funnelled here: GLib discards exceptions raised
+        inside callbacks, which would otherwise leave a running loop with no
+        timers — a hang instead of a crash.
+        """
+        if self.stop.is_set():
+            self._quit_loop()
+            return False
+        try:
+            self.step()
+        except BaseException as exc:  # pragma: no cover - driver safety net
+            self.fatal = exc
+            self._quit_loop()
+            return False
+        if self.stop.is_set():
+            self._quit_loop()
+            return False
+        return True
+
+    def _quit_loop(self) -> None:
+        if self.loop is not None:
+            self.loop.quit()
+
+    def handle_lock_signal(self, locked: bool) -> None:
+        """``ScreenSaver.ActiveChanged``: adopt the value, then account it.
+
+        The cache must learn the new value too, otherwise the next probe
+        returns the pre-signal state and the lock flips back.
+        """
+        self.lock_cache.set(locked)
+        self.collector.on_lock_changed(locked)
+
+    def handle_sleep_signal(self, sleeping: bool) -> None:
+        """``login1.PrepareForSleep``: account suspend/resume transitions."""
+        self.collector.on_sleep(sleeping)
+
+    # -- one poll iteration ------------------------------------------------
+
+    def step(self) -> None:
+        now_ts = time.time()
+        gap = self.collector.check_suspend_gap(
+            self.last_loop_ts, now_ts, self.suspend_threshold
+        )
+        if gap:
+            self.last_heartbeat = now_ts
+        self.last_loop_ts = now_ts
+
+        locked_now = self.lock_cache.is_locked()
+        unlocking = not locked_now and locked_now != self.collector.screen_locked
+        if locked_now != self.collector.screen_locked:
+            self.collector.on_lock_changed(locked_now)
+
+        # Bound streams first — database only, no D-Bus: recovery markers
+        # written after a sample would close the stream the sample just opened.
+        if gap and not locked_now:
+            self.collector.on_resume_after_gap(int(now_ts * 1000))
+        elif unlocking:
+            self.collector.recover_streams(int(now_ts * 1000))
+
+        if not self.collector.screen_locked:
+            try:
+                sample = get_current_active_window()
+            except Exception:
+                logger.exception("Error in polling loop (inner)")
+                sample = (None,) * 8 + (False,)
+            app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id, ok = sample
+            if not ok:
+                # Outage, not "nothing focused": observe() must not run, or
+                # every failed call would close the streams as unfocused.
+                self.note_outage(now_ts)
+            else:
+                self.note_recovery(now_ts)
+                now = now_ms()
+                self.collector.observe(
+                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
+                    window_id=window_id,
+                )
+
+        # Enumerate open windows last: a blocking GetAllWindows plus per-window
+        # queries — every millisecond spent there is a focus change nobody saw.
+        # The periodic arm is what discovers windows that open in the
+        # background and are never focused; recovery markers stay exclusive
+        # to gap/unlock, where streams actually need bounding.
+        snapshot_due = (
+            SNAPSHOT_INTERVAL > 0
+            and now_ts - self.last_snapshot >= SNAPSHOT_INTERVAL
+        )
+        if snapshot_due:
+            self.last_snapshot = now_ts
+        if (gap or unlocking or snapshot_due) and not self.collector.screen_locked:
+            self.collector.snapshot_open_windows(int(now_ts * 1000), recover=False)
+
+        if self.heartbeat_interval > 0:
+            now = time.time()  # cadence bookkeeping stays in seconds
+            if now - self.last_heartbeat >= self.heartbeat_interval:
+                self.collector.heartbeat(now_ms())
+                self.last_heartbeat = now
+
+        # Reap is independent of the heartbeat (see REAP_INTERVAL): an open
+        # row is billed to `now` by every reader, so a dead process that is
+        # never closed keeps counting forever.
+        now = time.time()
+        if now - self.last_reap >= REAP_INTERVAL:
+            self.last_reap = now
+            self.collector.reap_dead_instances(now_ms())
+
+        self.maybe_log_stats()
+
+    def note_outage(self, now_ts: float) -> None:
+        """Extension did not answer: hold streams open, then bound them.
+
+        Before this, a failing ``Get()`` produced an all-None sample and the
+        collector closed every stream as ``unfocused`` — downtime billed as
+        attention-free focus time, indistinguishable from a real idle desktop.
+        """
+        if self.outage_since is None:
+            self.outage_since = now_ts
+            self.outage_bounded = False
+            logger.warning(
+                "Focused-window extension unavailable; holding focus streams open"
+            )
+            return
+        if self.outage_bounded or now_ts - self.outage_since < OUTAGE_GRACE:
+            return
+        ts = int(now_ts * 1000)  # recovery marker is a focus_events row
+        for key in list(self.collector.active_focus.keys()):
+            self.collector._close_stream(key, KIND_RECOVERY, ts)
+        self.outage_bounded = True
+        logger.warning(
+            "Extension silent for %.1fs; bounded open streams with recovery markers",
+            now_ts - self.outage_since,
+        )
+
+    def note_recovery(self, now_ts: float) -> None:
+        if self.outage_since is None:
+            return
+        logger.info(
+            "Focused-window extension back after %.0fs; resuming focus accounting",
+            now_ts - self.outage_since,
+        )
+        self.outage_since = None
+        self.outage_bounded = False
+
+    def maybe_log_stats(self) -> None:
+        """Periodic DEBUG summary: is sampling happening, is focus recorded?"""
+        now = time.time()
+        if now - self.last_stats < STATS_LOG_INTERVAL:
+            return
+        self.last_stats = now
+        collector = self.collector
+        logger.debug(
+            "Sampling: samples=%d focus_rows=%d duplicates=%d"
+            " (unchanged %.0f%% of samples)",
+            collector.samples, collector.focus_rows, collector.duplicates,
+            (100.0 * collector.duplicates / collector.samples)
+            if collector.samples else 0.0,
+        )
+
+    def shutdown(self) -> None:
+        ts = now_ms()
+        for key in list(self.collector.active_focus.keys()):
+            self.collector._close_stream(key, KIND_SHUTDOWN, ts)
+        append_focus_event(
+            self.conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
+        )
+        self.conn.close()
+        logger.info("Tracker stopped")
+
+
+def run_blocking(session: PollSession) -> None:
+    """Poll-only driver (no GLib): timer cadence + wakeup flag."""
+    while session._run_step():
+        session.wakeup.wait(session.poll_interval)
+
+
+def _add_unix_signal(signum: int, handler) -> None:
+    """Attach ``signum`` to the running GLib loop (no Python handler involved).
+
+    ``GLib.unix_signal_add`` lives in the ``GLibUnix`` namespace on current
+    PyGObject and is deprecated at its old spelling; keep it only as fallback.
+    """
+    try:
+        from gi.repository import GLibUnix
+    except Exception:  # pragma: no cover - PyGObject without GLibUnix
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+        return
+    if hasattr(GLibUnix, "signal_add"):
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+    else:  # pragma: no cover - very old GLibUnix
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+
+
+def run_glib(session: PollSession) -> None:
+    """Preferred driver: one GLib loop for the poll timer *and* signals."""
+    if session.stop.is_set():
+        return
+    if load_glib() is None:  # pragma: no cover - main() checks first
+        raise RuntimeError("GLib driver requested but PyGObject is unavailable")
+    loop = GLib.MainLoop()
+    session.loop = loop
+    try:
+        GLib.timeout_add(
+            max(1, int(session.poll_interval * 1000)), session._run_step
+        )
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            # GLib must own the signal while the loop runs: a Python handler
+            # would not execute until the loop returned to the bytecode loop,
+            # i.e. never.
+            _add_unix_signal(sig, lambda s=sig: (session.request_stop(s), True)[1])
+        loop.run()
+    except KeyboardInterrupt:  # pragma: no cover - GLib owns SIGINT here
+        session.request_stop(signal.SIGINT)
+    finally:
+        session.loop = None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     dev_dir = None
@@ -1147,93 +1778,61 @@ def main(argv: list[str] | None = None) -> int:
     init_db(db_path)
     conn = open_db(db_path)
     collector = SessionCollector(conn)
-
-    stop = threading.Event()
-    wakeup = SignalWakeup()
-
-    def _handle_stop(signum, frame):
-        logger.info("Signal %s received; shutting down", signum)
-        stop.set()
-        wakeup.notify()
+    session = PollSession(
+        conn, collector, poll_interval, heartbeat_interval, suspend_threshold
+    )
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            signal.signal(sig, _handle_stop)
+            signal.signal(sig, session.request_stop)
         except (OSError, ValueError):
             pass
 
-    if not no_wait and not wait_for_dbus_service():
+    if not no_wait and not wait_for_dbus_service(
+        stop=lambda: session.stop.is_set()
+    ):
+        if session.stop.is_set():
+            logger.info("Startup interrupted; shutting down")
+            return 0
         logger.error("Exiting: D-Bus service unavailable")
         return 1
 
     if not args.no_subscribe and dbus is not None:
-        subscribe_focus_changed(wakeup)
+        subscribe_focus_changed(session)
         subscribe_lock_sleep(
-            wakeup,
-            on_lock=lambda locked: collector.on_lock_changed(locked),
-            on_sleep=lambda sleeping: collector.on_sleep(sleeping),
+            session,
+            on_lock=session.handle_lock_signal,
+            on_sleep=session.handle_sleep_signal,
         )
 
     collector.snapshot_open_windows()
-    last_heartbeat = time.time()
-    last_loop_ts = time.time()
+    session.last_heartbeat = time.time()
+    session.last_loop_ts = time.time()
+    glib = load_glib()
     logger.info(
-        "Entering main loop (poll: %d s, heartbeat: %d s, suspend-threshold: %d s)",
+        "Entering main loop (poll: %s s, heartbeat: %s s, suspend-threshold: %s s,"
+        " driver: %s)",
         poll_interval, heartbeat_interval, suspend_threshold,
+        "glib" if glib is not None else "blocking",
     )
     try:
-        while not stop.is_set():
-            now_ts = time.time()
-            if collector.check_suspend_gap(last_loop_ts, now_ts, suspend_threshold):
-                if not is_screen_locked():
-                    collector.on_resume_after_gap(now_ts)
-                    collector.snapshot_open_windows(now_ts)
-                last_heartbeat = now_ts
-            last_loop_ts = now_ts
-
-            locked_now = is_screen_locked()
-            if locked_now != collector.screen_locked:
-                collector.on_lock_changed(locked_now)
-                if not locked_now:
-                    collector.snapshot_open_windows()
-
-            if not collector.screen_locked:
-                try:
-                    sample = get_current_active_window()
-                except Exception:
-                    logger.exception("Error in polling loop (inner)")
-                    sample = (None,) * 8
-                app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, window_id = sample
-                now = int(time.time())
-                collector.observe(
-                    app_id, app_name, pid, exe, sandbox, mon_id, mon_conn, now,
-                    window_id=window_id,
-                )
-
-            if heartbeat_interval > 0:
-                now = time.time()
-                if now - last_heartbeat >= heartbeat_interval:
-                    collector.heartbeat(now)
-                    collector.reap_dead_instances(now)
-                    last_heartbeat = now
-
-            if stop.is_set():
-                break
-            wakeup.wait(poll_interval)
+        if glib is not None:
+            run_glib(session)
+        else:
+            logger.warning(
+                "GLib unavailable: D-Bus signals are never dispatched"
+                " (poll fallback only)"
+            )
+            run_blocking(session)
+        if session.fatal is not None:
+            raise session.fatal
     except KeyboardInterrupt:
         logger.info("Termination signal received")
     except Exception:
         logger.exception("Fatal error in main loop")
         raise
     finally:
-        ts = int(time.time())
-        for key in list(collector.active_focus.keys()):
-            collector._close_stream(key, KIND_SHUTDOWN, ts)
-        append_focus_event(
-            conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
-        )
-        conn.close()
-        logger.info("Tracker stopped")
+        session.shutdown()
     return 0
 
 

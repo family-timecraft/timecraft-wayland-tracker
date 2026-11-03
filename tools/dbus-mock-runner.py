@@ -59,7 +59,8 @@ def run_scripted(tracker, db_path):
     conn = tracker.open_db(db_path)
     try:
         col = tracker.SessionCollector(conn, username="mock-runner")
-        ts = 1_700_000_000
+        # Collector clock: epoch milliseconds (focus_events.focus_time).
+        ts = 1_700_000_000_000
         col.observe("app.A", "A", 100, None, "native", 0, "HDMI-1", now=ts)
         col.observe("app.B", "B", 101, None, "native", 0, "HDMI-1", now=ts + 1)
         col.observe("app.C", "C", 102, None, "native", 1, "DP-1", now=ts + 2)
@@ -80,7 +81,7 @@ def run_rapid(tracker, db_path, count=500):
     conn = tracker.open_db(db_path)
     try:
         col = tracker.SessionCollector(conn, username="mock-runner")
-        ts = 2_000_000_000
+        ts = 2_000_000_000_000
         for i in range(count):
             app = f"app.{i % 7}"
             col.observe(app, f"Title {app}", 200 + i, None, "native",
@@ -110,7 +111,7 @@ def run_fuzz(tracker, db_path, count=500, seed=0):
     conn = tracker.open_db(db_path)
     try:
         col = tracker.SessionCollector(conn, username="mock-runner")
-        ts = 3_000_000_000
+        ts = 3_000_000_000_000
         monitors = [(0, "HDMI-1"), (1, "DP-1")]
         inserts = locks = idles = 0
         for i in range(count):
