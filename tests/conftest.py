@@ -46,12 +46,20 @@ def collector(conn, tracker_module):
 
 
 class FakeProxy:
-    """Minimal stand-in for the extension + ScreenSaver objects."""
+    """Minimal stand-in for the extension, ScreenSaver and login1 objects."""
 
     def __init__(self, state):
         self._state = state
 
-    def Get(self):  # extension FocusedWindow.Get() -> JSON string
+    def Get(self, *args, **kwargs):
+        # No args    -> extension FocusedWindow.Get() -> JSON string
+        # (iface, m) -> org.freedesktop.DBus.Properties.Get: "LockedHint" is
+        #               the login1 lock vote, "ActiveSession" the seat path.
+        if args:
+            member = str(args[-1])
+            if member == "ActiveSession":
+                return ("9", self._state["login1_path"])
+            return self._state.get("locked_hint", False)
         return json.dumps(self._state["focused"])
 
     def GetVisibleWindows(self):  # extension -> JSON list string
@@ -63,6 +71,14 @@ class FakeProxy:
 
     def GetActive(self):  # ScreenSaver.GetActive() -> bool
         return self._state["locked"]
+
+    def GetSessionByPID(self, *args, **kwargs):  # login1 -> session object path
+        return self._state["login1_path"]
+
+    def ListSessions(self, *args, **kwargs):  # a(susso): id, uid, name, seat, path
+        return [
+            ("9", os.getuid(), "tester", "seat0", self._state["login1_path"])
+        ]
 
 
 class FakeBus:
@@ -83,23 +99,38 @@ class FakeDbusModule:
         return proxy
 
 
+@pytest.fixture(autouse=True)
+def reset_lock_probe_state(tracker_module):
+    """Module-level login1/hint state must never leak between tests."""
+    tracker_module._LOGIN1_PATH = ""
+    tracker_module._LOGIN1_UNTIL = 0.0
+    tracker_module._HINT_SINCE = None
+    tracker_module._HINT_DEMOTED = False
+    yield
+
+
 @pytest.fixture()
 def mock_bus(monkeypatch, tracker_module):
-    """Patch _session_bus + dbus.Interface with scripted JSON state.
+    """Patch _session_bus/_system_bus + dbus.Interface with scripted state.
 
     Usage:
         mock_bus["focused"] = {"focused": True, "app_id": "app.A", ...}
         mock_bus["visible"] = [...]
-        mock_bus["locked"] = True/False
+        mock_bus["locked"] = True/False            # ScreenSaver.GetActive()
+        mock_bus["locked_hint"] = True/False       # login1 LockedHint
+        mock_bus["login1_path"] = "/org/..."       # resolved session path
     """
     state = {
         "focused": {"focused": False},
         "visible": [],
         "all": None,
         "locked": False,
+        "locked_hint": False,
+        "login1_path": "/org/freedesktop/login1/session/9",
     }
     fake_bus = FakeBus(state)
     monkeypatch.setattr(tracker_module, "_session_bus", lambda: fake_bus)
+    monkeypatch.setattr(tracker_module, "_system_bus", lambda: fake_bus)
     monkeypatch.setattr(
         tracker_module, "dbus", FakeDbusModule(), raising=False
     )

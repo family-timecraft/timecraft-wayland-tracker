@@ -14,7 +14,10 @@ Features:
   poll-fallback heartbeat via :class:`SignalWakeup`.
 * Active/inactive multi-monitor accounting keyed by :func:`monitor_key`.
 * Lock handling via ``org.gnome.ScreenSaver`` / ``org.freedesktop.ScreenSaver``
-  ``ActiveChanged`` + polling fallback; sleep handling via
+  ``ActiveChanged`` + polling fallback, corroborated by the login1
+  ``LockedHint`` property (system bus, written before the shield reports
+  active), plus a WARNING when the extension's bus name vanishes while every
+  lock probe still answers "unlocked"; sleep handling via
   ``org.freedesktop.login1`` ``PrepareForSleep`` + wall-clock suspend-gap
   detection (no dependency on signals firing around suspend).
 * Atomic WAL persistence: ``journal_mode=WAL``, ``busy_timeout=5000``,
@@ -119,6 +122,12 @@ DBUS_CALL_TIMEOUT = get_env_float("TRACKER_DBUS_CALL_TIMEOUT", 2.0, minimum=0.1)
 # service that errored is skipped before it is tried again.
 LOCK_CACHE_TTL = get_env_float("TRACKER_LOCK_TTL", 1.0, minimum=0.0)
 LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
+# How long a login1/ScreenSaver lock disagreement is believed. The hint can
+# legitimately lead GetActive by about a second (gnome-shell writes it in
+# _setLocked() before the shield reports active), so a short disagreement is
+# the lock we want to catch; one lasting this long is a stale hint left by a
+# shell that died mid-lock, and believing it would freeze focus accounting.
+HINT_DISAGREE_TTL = get_env_float("TRACKER_LOCK_HINT_TTL", 60.0, minimum=0.0)
 # last_seen freshness: the heartbeat is the authority, observe() only nudges
 # it — one write per interval instead of one per poll iteration.
 TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
@@ -496,6 +505,13 @@ def _session_bus():  # pragma: no cover - requires live session bus
     return dbus.SessionBus()
 
 
+def _system_bus():  # pragma: no cover - requires live system bus
+    """logind lives on the *system* bus; the session bus cannot reach it."""
+    if dbus is None:
+        raise RuntimeError("dbus module unavailable")
+    return dbus.SystemBus()
+
+
 def wait_for_dbus_service(
     timeout: int = DBUS_SERVICE_WAIT, stop: "callable | None" = None  # type: ignore[valid-type]
 ) -> bool:
@@ -532,16 +548,172 @@ LOCK_SERVICES = (
     ),
 )
 
+# login1 is the independent lock vote: a *property* on the system bus, written
+# by gnome-shell in ScreenShield._setLocked() — which runs before the shield
+# reports active — so LockedHint can lead GetActive by about a second.
+LOGIN1_BUS = "org.freedesktop.login1"
+LOGIN1_SERVICE = "org.freedesktop.login1.Session"
+LOGIN1_MANAGER_PATH = "/org/freedesktop/login1"
+LOGIN1_MANAGER_IFACE = "org.freedesktop.login1.Manager"
+LOGIN1_SEAT_PATH = "/org/freedesktop/login1/seat/seat0"
+LOGIN1_SEAT_IFACE = "org.freedesktop.login1.Seat"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+
+# Session path resolved once per process. ``""`` plus a backoff timestamp
+# means "this process is in no login session": stop asking every poll.
+_LOGIN1_PATH = ""
+_LOGIN1_UNTIL = 0.0
+_HINT_SINCE: float | None = None  # when GetActive and the hint first disagreed
+_HINT_DEMOTED = False              # sustained disagreement: stop trusting it
+
+
+def _login1_session_path(bus) -> str | None:
+    """Object path of the session whose ``LockedHint`` we read.
+
+    ``GetSessionByPID`` is exact but only answers for a process inside a login
+    session — the tracker normally runs as a systemd *user* service, which is
+    not — so the fallbacks walk outward: every session of our uid (preferring
+    one attached to a seat, i.e. the graphical session), then the seat's
+    active session. Resolved once; a miss is retried after ``LOCK_PROBE_TTL``
+    instead of on every poll.
+    """
+    global _LOGIN1_PATH, _LOGIN1_UNTIL
+    if _LOGIN1_PATH:
+        return _LOGIN1_PATH
+    now = time.monotonic()
+    if now < _LOGIN1_UNTIL:
+        return None
+
+    try:
+        mgr = dbus.Interface(
+            bus.get_object(LOGIN1_BUS, LOGIN1_MANAGER_PATH), LOGIN1_MANAGER_IFACE
+        )
+    except Exception:
+        mgr = None
+
+    path = ""
+    if mgr is not None:
+        try:
+            path = str(_iface_call(mgr.GetSessionByPID, os.getpid()))
+        except Exception:
+            path = ""
+        if not path:
+            try:
+                best = ""
+                for entry in _iface_call(mgr.ListSessions) or ():
+                    # a(susso): session id, uid, user name, seat id, path
+                    if int(entry[1]) != os.getuid():
+                        continue
+                    best = best or str(entry[4])
+                    if str(entry[3]):  # seat-attached -> the graphical session
+                        path = str(entry[4])
+                        break
+                path = path or best
+            except Exception:
+                path = ""
+
+    if not path:
+        try:
+            seat = dbus.Interface(
+                bus.get_object(LOGIN1_BUS, LOGIN1_SEAT_PATH), LOGIN1_SEAT_IFACE
+            )
+            props = dbus.Interface(seat, PROPERTIES_IFACE)
+            active = _iface_call(props.Get, LOGIN1_SEAT_IFACE, "ActiveSession")
+            path = str(active[1]) if active else ""
+            if path and not path.startswith("/"):
+                path = ""
+        except Exception:
+            path = ""
+
+    if path:
+        _LOGIN1_PATH = path
+        logger.debug("login1 session resolved: %s", path)
+        return path
+
+    _LOGIN1_UNTIL = now + LOCK_PROBE_TTL
+    logger.debug(
+        "login1 session not found (process outside a login session); "
+        "LockedHint unavailable for %.0fs",
+        LOCK_PROBE_TTL,
+    )
+    return None
+
+
+def _locked_hint() -> tuple[bool | None, bool]:
+    """``(LockedHint, readable)`` from logind — the independent lock vote.
+
+    ``(None, False)`` means *no vote*: no system bus, no login session for
+    this process, or a property that failed to read. The vote is asymmetric on
+    purpose — a ``True`` can establish a lock the shield has not registered
+    yet, but a ``False`` never overturns a ScreenSaver answer, because an
+    account without a password never gets a hint written at all.
+    """
+    if dbus is None:
+        return None, False
+    try:
+        bus = _system_bus()
+        path = _login1_session_path(bus)
+        if not path:
+            return None, False
+        props = dbus.Interface(bus.get_object(LOGIN1_BUS, path), PROPERTIES_IFACE)
+        value = _iface_call(props.Get, LOGIN1_SERVICE, "LockedHint")
+        return bool(value), True
+    except Exception as e:
+        logger.debug("is_screen_locked: service=%s unavailable: %s", LOGIN1_SERVICE, e)
+        return None, False
+
+
+def _reset_hint_disagreement() -> None:
+    global _HINT_SINCE, _HINT_DEMOTED
+    _HINT_SINCE = None
+    _HINT_DEMOTED = False
+
+
+def _hint_vote(active: bool | None, hint: bool | None) -> bool:
+    """Merge the login1 vote into the ScreenSaver answer.
+
+    A hint saying "locked" while a live ``GetActive()`` says "unlocked" is
+    either the unregistered lock this vote exists to catch (observed: the hint
+    flips about a second before the shield) or a stale hint left behind by a
+    shell that died mid-lock. The first ``HINT_DISAGREE_TTL`` seconds are
+    believed; after that the hint is demoted until the two sources agree
+    again, because a permanently "locked" hint would stop focus sampling for
+    the rest of the session.
+    """
+    global _HINT_SINCE, _HINT_DEMOTED
+    if not hint or active is not False:
+        _reset_hint_disagreement()
+        return bool(hint)
+    now = time.monotonic()
+    if _HINT_SINCE is None:
+        _HINT_SINCE = now
+    if now - _HINT_SINCE < HINT_DISAGREE_TTL:
+        return True
+    if not _HINT_DEMOTED:
+        _HINT_DEMOTED = True
+        logger.warning(
+            "login1 LockedHint still reports locked %.0fs after GetActive() "
+            "started reporting unlocked; trusting GetActive from now on "
+            "(stale hint?)",
+            now - _HINT_SINCE,
+        )
+    return False
+
 
 def probe_screen_lock(
     preferred: str | None = None, skip: "set[str] | None" = None  # type: ignore[valid-type]
 ) -> tuple[bool, str | None, list[str]]:
-    """Poll ScreenSaver state.
+    """Poll lock state: ScreenSaver ``GetActive``, corroborated by login1.
 
     Returns ``(locked, answering service, services that errored)``. An unknown
     service still means unlocked (sentinel False); ``preferred`` is tried
     first so a known-good answer costs one round-trip instead of two, and
     ``skip`` lets the caller drop services that just failed.
+
+    ``GetActive() is True`` ends the probe after a single round-trip.
+    Otherwise the login1 ``LockedHint`` property gets an independent vote
+    (see :func:`_hint_vote`): its ``True`` promotes an unregistered lock,
+    its ``False`` merely fails to corroborate and changes nothing.
     """
     if dbus is None:
         return False, None, []
@@ -551,6 +723,8 @@ def probe_screen_lock(
             s for s in services if s[0] != preferred
         )
     failed: list[str] = []
+    active: bool | None = None
+    answering: str | None = None
     for service, path, iface_name in services:
         if skip and service in skip:
             logger.debug(
@@ -561,16 +735,38 @@ def probe_screen_lock(
             bus = _session_bus()
             proxy = bus.get_object(service, path)
             active = bool(_iface_call(dbus.Interface(proxy, iface_name).GetActive))
+            answering = service
             logger.debug("is_screen_locked: service=%s GetActive()=%s", service, active)
-            return active, service, failed
+            break
         except Exception as e:
             logger.debug("is_screen_locked: service=%s unavailable: %s", service, e)
             failed.append(service)
-    return False, None, failed
+
+    if active:
+        _reset_hint_disagreement()  # both sources agree on "locked"
+        return True, answering, failed
+
+    hint: bool | None = None
+    hint_ok = False
+    hint_skipped = bool(skip and LOGIN1_SERVICE in skip)
+    if not hint_skipped:
+        hint, hint_ok = _locked_hint()
+        if not hint_ok:
+            # Unreadable here (no login session / system bus) is a real miss:
+            # mark it unhealthy so the cache backs off instead of re-asking.
+            failed.append(LOGIN1_SERVICE)
+
+    if _hint_vote(active, hint):
+        logger.debug(
+            "is_screen_locked: login1 LockedHint corroborates lock (GetActive=%s)",
+            active,
+        )
+        return True, answering or LOGIN1_SERVICE, failed
+    return False, answering or (LOGIN1_SERVICE if hint_ok else None), failed
 
 
 def is_screen_locked() -> bool:
-    """Poll ScreenSaver state; unknown service means unlocked (sentinel False)."""
+    """Poll lock state; unknown sources mean unlocked (sentinel False)."""
     return probe_screen_lock()[0]
 
 
@@ -780,6 +976,9 @@ def subscribe_lock_sleep(
             dbus_interface="org.gnome.ScreenSaver",
         )
         status["screensaver"] = True
+        # Success must be as visible as failure: a log where only failures are
+        # written cannot prove which channel was armed (2026-11-04 evidence run).
+        logger.info("Subscribed to ScreenSaver ActiveChanged signals")
     except Exception:
         logger.debug("ScreenSaver signal subscription failed", exc_info=True)
     try:
@@ -800,6 +999,7 @@ def subscribe_lock_sleep(
             path="/org/freedesktop/login1",
         )
         status["login1"] = True
+        logger.info("Subscribed to login1 PrepareForSleep signals")
     except Exception:
         logger.debug("login1 signal subscription failed", exc_info=True)
     if not any(status.values()):
@@ -1158,6 +1358,9 @@ class SessionCollector:
                 self._close_stream(key, KIND_LOCKED, ts)
             self._append_global(KIND_LOCKED, ts)
         else:
+            # Symmetry with the lock line: without it a lock/unlock pair can
+            # not be read off the log, only off focus_events.
+            logger.info("Screen unlocked — resuming focus accounting")
             self._append_global(KIND_UNLOCKED, ts)
 
     def on_sleep(self, sleeping: bool, now: int | None = None) -> None:
@@ -1495,6 +1698,7 @@ class PollSession:
         self.fatal: BaseException | None = None
         self.outage_since: float | None = None
         self.outage_bounded = False
+        self.lock_disagreement_warned = False
         self.pending_recovery = False
         self.last_heartbeat = time.time()
         self.last_loop_ts = time.time()
@@ -1606,6 +1810,7 @@ class PollSession:
                 # Outage, not "nothing focused": observe() must not run, or
                 # every failed call would close the streams as unfocused.
                 self.note_outage(now_ts)
+                self.note_lock_disagreement(now_ts)
             else:
                 self.note_recovery(now_ts)
                 now = now_ms()
@@ -1654,6 +1859,7 @@ class PollSession:
         if self.outage_since is None:
             self.outage_since = now_ts
             self.outage_bounded = False
+            self.lock_disagreement_warned = False
             logger.warning(
                 "Focused-window extension unavailable; holding focus streams open"
             )
@@ -1678,6 +1884,34 @@ class PollSession:
         )
         self.outage_since = None
         self.outage_bounded = False
+        self.lock_disagreement_warned = False
+
+    def note_lock_disagreement(self, now_ts: float) -> None:
+        """Extension lost while every lock probe still says unlocked.
+
+        On a real lock gnome-shell disables the extension (session mode ->
+        ``unlock-dialog``) about a second *before* the shield reports active,
+        so a short overlap is normal and ``OUTAGE_GRACE`` absorbs it — this is
+        only asked when sampling continues, i.e. the state never became
+        locked. An overlap that outlives the grace is the 2026-11-04 22:59
+        episode: name gone, no ``ActiveChanged``, ``GetActive()`` False for
+        the whole window. Say so once per episode instead of silently filing
+        a lock that never registered as an outage (or vice versa).
+        """
+        if self.lock_disagreement_warned or self.outage_since is None:
+            return
+        if now_ts - self.outage_since < OUTAGE_GRACE:
+            return
+        if self.lock_cache.is_locked():
+            return
+        self.lock_disagreement_warned = True
+        logger.warning(
+            "Extension name gone for %.0fs while every lock probe still reports "
+            "unlocked (no ActiveChanged, GetActive=False) — accounting this as "
+            "an outage, not a lock; if the screen really locked, the ScreenSaver "
+            "channel is blind",
+            now_ts - self.outage_since,
+        )
 
     def maybe_log_stats(self) -> None:
         """Periodic DEBUG summary: is sampling happening, is focus recorded?"""

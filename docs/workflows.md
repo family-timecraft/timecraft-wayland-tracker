@@ -22,7 +22,9 @@ writer multi-process WAL stress (zero `database is locked`), RSS probe,
 
 Also covered: signal-burst coalescing and driver wiring
 (`test_sample_throttle.py`), lock-cache TTL/backoff
-(`test_lock_cache.py`), skipped-switch observability
+(`test_lock_cache.py`), lock sources (login1 `LockedHint` corroboration,
+stale-hint demotion, subscription + unlock logging, extension-vs-lock
+disagreement: `test_lock_sources.py`), skipped-switch observability
 (`test_observability.py`), extension-outage accounting (`test_outage.py`),
 poll-step ordering (`test_step_order.py`), millisecond focus timestamps
 (`test_time_units.py`), and cadence configuration (`test_config.py`).

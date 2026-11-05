@@ -33,8 +33,10 @@ def load_tracker():
 def db_rows(db_path):
     conn = sqlite3.connect(db_path)
     try:
+        # Schema since the focus_events split: a session is open while
+        # is_closed = 0 (there is no end_time column any more).
         return conn.execute(
-            "SELECT app_id, start_time, end_time FROM usage_log ORDER BY id"
+            "SELECT app_id, start_time, is_closed FROM usage_log ORDER BY id"
         ).fetchall()
     finally:
         conn.close()
@@ -42,8 +44,8 @@ def db_rows(db_path):
 
 def report(db_path, active_count, label):
     rows = db_rows(db_path)
-    closed = [r for r in rows if r[2] is not None]
-    open_rows = [r for r in rows if r[2] is None]
+    closed = [r for r in rows if r[2]]
+    open_rows = [r for r in rows if not r[2]]
     dropped = len(rows) - len(closed) - len(open_rows)  # always 0 by construction
     ok = dropped == 0 and len(open_rows) == active_count
     print(

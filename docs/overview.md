@@ -30,6 +30,17 @@ Lock/sleep handling is layered: `FocusChanged` / `ActiveChanged` /
 2 s poll remains the fallback heartbeat; wall-clock suspend-gap detection
 (`max(poll_interval * 5, 30)` s) covers sleeps where signals never fire.
 
+The poll itself consults two independent sources: `ScreenSaver.GetActive()`
+on the session bus, and the logind `LockedHint` property on the system bus —
+gnome-shell writes the latter in `ScreenShield._setLocked()`, about a second
+before the shield reports active, so a lock neither signal nor probe has
+registered yet still counts. A hint that keeps disagreeing with a live
+`GetActive()` for longer than `TRACKER_LOCK_HINT_TTL` is demoted as stale
+instead of freezing focus accounting. When the extension's bus name
+disappears while every lock probe still answers "unlocked", the daemon logs
+one WARNING per episode and accounts an outage — never an invented lock
+(observed 2026-11-04 22:59:55).
+
 ## D-Bus contract (extension side)
 
 - `org.gnome.Shell.Extensions.FocusedWindow.Get()` → JSON `focused`

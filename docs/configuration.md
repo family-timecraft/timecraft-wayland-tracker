@@ -14,7 +14,8 @@ All `*_PATH` variables support `~` expansion.
 | `TRACKER_DBUS_WAIT` | `30` | startup wait for the extension service, seconds |
 | `TRACKER_DBUS_CALL_TIMEOUT` | `2` | timeout of every blocking D-Bus call, seconds (dbus-python's default is 25) |
 | `TRACKER_LOCK_TTL` | `1` | freshness of a ScreenSaver probe, seconds |
-| `TRACKER_LOCK_PROBE_TTL` | `60` | backoff before re-probing a ScreenSaver name that errored, seconds |
+| `TRACKER_LOCK_PROBE_TTL` | `60` | backoff before re-probing a lock source that errored (ScreenSaver or login1), seconds |
+| `TRACKER_LOCK_HINT_TTL` | `60` | how long a login1/ScreenSaver lock disagreement is believed before the hint is demoted as stale, seconds |
 | `TRACKER_SAMPLE_MIN_INTERVAL` | `0.05` | minimum gap between two signal-driven samples, seconds |
 | `TRACKER_TOUCH_INTERVAL` | `5` | minimum gap between `last_seen` writes from `observe()`, seconds (`0` = every poll) |
 | `TRACKER_STATS_LOG_INTERVAL` | `30` | cadence of the `Sampling:` DEBUG summary, seconds |
