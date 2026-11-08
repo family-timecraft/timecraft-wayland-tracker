@@ -311,6 +311,68 @@ def test_snapshot_inserts_instances_no_focus(collector, db_path, mock_bus):
     assert summary["instances"] == 0  # idempotent
 
 
+def test_collector_recovers_on_next_poll_after_in_place_cleanup(
+    collector, db_path, mock_bus
+):
+    """When usage_log/focus_events are cleaned in place while the collector is
+    running, the next observe() poll mints a new instance_id (bypassing the
+    in-memory active_focus/_open deduplication gate) and snapshot_open_windows
+    re-creates closed background instances.
+    """
+    from tests.conftest import focus_payload
+
+    own_pid = os.getpid()
+    collector.observe(
+        "app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1_000_000, window_id=7
+    )
+    first_instance_id = collector.active_focus["id:0"]["instance_id"]
+    assert collector._open.get("id:0") is True
+
+    # Simulate scoped cleanup at cutoff lo = 1_500 s (1_500_000 ms):
+    # pre-cutoff open instance is clamped and closed, and in-period focus events
+    # are deleted.
+    ext = sqlite3.connect(db_path)
+    try:
+        ext.execute(
+            "UPDATE usage_log SET last_seen = 1500, is_closed = 1"
+            " WHERE start_time < 1500 AND is_closed = 0"
+        )
+        ext.execute("DELETE FROM focus_events WHERE focus_time >= 1000000")
+        ext.commit()
+    finally:
+        ext.close()
+
+    # Next poll of the exact same focused window (no focus switch) must mint a
+    # fresh open instance and append a fresh focus event.
+    collector.observe(
+        "app.A", "A", own_pid, None, "native", 0, "HDMI-1", now=1_502_000, window_id=7
+    )
+    second_instance_id = collector.active_focus["id:0"]["instance_id"]
+    assert second_instance_id > first_instance_id
+    instances = open_instances(db_path)
+    assert len(instances) == 2
+    assert instances[0][4] == 1  # clamped pre-cutoff row closed
+    assert instances[1][4] == 0  # newly minted row open
+    events = open_events(db_path)
+    assert len(events) == 1
+    assert events[0][0] == second_instance_id
+    assert events[0][4] == 1_502_000
+
+    # Background window whose pre-cutoff row was closed is re-snapshotted
+    # because snapshot_open_windows checks is_closed = 0.
+    ext = sqlite3.connect(db_path)
+    try:
+        ext.execute("UPDATE usage_log SET is_closed = 1 WHERE is_closed = 0")
+        ext.commit()
+    finally:
+        ext.close()
+    mock_bus["all"] = [
+        dict(focus_payload("app.A", "A", pid=own_pid), focused=False),
+    ]
+    summary = collector.snapshot_open_windows(now=1_560_000)
+    assert summary["instances"] == 1
+
+
 def test_proc_start_time_is_stable_process_start_not_vsize():
     """Regression: field 22 (starttime) is stable; field 23 (vsize) is not.
 

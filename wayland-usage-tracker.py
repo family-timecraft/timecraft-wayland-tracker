@@ -1507,7 +1507,9 @@ class SessionCollector:
                 continue
             start = get_proc_start_time(pid) or 0
             exists = self.conn.execute(
-                "SELECT id FROM usage_log WHERE pid = ? AND proc_start_time = ?",
+                "SELECT id FROM usage_log"
+                " WHERE pid = ? AND proc_start_time = ?"
+                " AND (is_closed = 0 OR proc_start_time = 0)",
                 (pid, start),
             ).fetchone()
             if exists is not None:
