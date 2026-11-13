@@ -38,6 +38,21 @@ Set `--log-level` independently from the database path; for example,
 `./wayland-usage-tracker.py --log-level DEBUG` enables debug logs while
 continuing to use the configured `TRACKER_DB_PATH`.
 
+## State file permissions
+
+The usage database, its WAL sidecars, and `tracker.log` are created
+owner-only (`0600` files, `0700` directories), and existing regular files
+are tightened to `0600` on every start — the collector's history must not
+be readable by other local accounts. Creation modes are explicit, so the
+behaviour is identical under any invoking shell's umask; `main()` also
+sets `umask 0077` to match the shipped unit's `UMask=0077`. Symlinks and
+device nodes are never created, tightened, or followed, which keeps
+`--log-path /dev/stderr` working unchanged.
+
+The packaged service additionally sets `RefuseManualStop=yes`, so a plain
+`systemctl --user stop timecraft-tracker` is refused — see
+[`workflows.md`](workflows.md) for the deliberate-stop escape hatch.
+
 ## Focus capture
 
 The poll loop is driven by a **GLib main loop** whenever PyGObject is

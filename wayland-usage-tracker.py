@@ -209,6 +209,49 @@ COUNTABLE_END_KINDS = frozenset(
 GLOBAL_MONITOR_KEY = "global"
 
 
+# === File permissions ===
+
+OWNER_ONLY_DIR_MODE = 0o700
+OWNER_ONLY_FILE_MODE = 0o600
+
+
+def ensure_private_dir(path: str) -> None:
+    """Create ``path`` (and missing parents) with mode 0700.
+
+    Existing directories are left untouched: the collector never decides
+    the mode of a directory it did not create.
+    """
+    os.makedirs(path, mode=OWNER_ONLY_DIR_MODE, exist_ok=True)
+
+
+def tighten_private_file(path: str) -> None:
+    """Tighten an existing regular file to 0600.
+
+    Symlinks, devices, and FIFOs are a no-op — ``--log-path /dev/stderr``
+    must keep working, and chmod must never follow a link.
+    """
+    if os.path.isfile(path) and not os.path.islink(path):
+        os.chmod(path, OWNER_ONLY_FILE_MODE)
+
+
+def ensure_private_file(path: str) -> None:
+    """Create ``path`` with mode 0600 without truncating existing content.
+
+    A pre-existing regular file is tightened to 0600 as well, so databases
+    written before owner-only creation lose their world-readable window
+    on the next start.
+    """
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, OWNER_ONLY_FILE_MODE)
+    except FileExistsError:
+        tighten_private_file(path)
+    else:
+        os.close(fd)
+        # Normalise to exactly 0600 — a pathological umask can strip bits
+        # off the creation mode as well.
+        os.chmod(path, OWNER_ONLY_FILE_MODE)
+
+
 # === Database ===
 
 def init_db(db_path: str | None = None) -> None:
@@ -218,7 +261,7 @@ def init_db(db_path: str | None = None) -> None:
     discarded on switch-over; a fresh ``usage.db`` starts here.
     """
     path = db_path or DB_PATH
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    ensure_private_dir(os.path.dirname(os.path.abspath(path)))
     conn = open_db(path)
     try:
         legacy = conn.execute(
@@ -305,12 +348,17 @@ def init_db(db_path: str | None = None) -> None:
 
 
 def open_db(db_path: str | None = None) -> sqlite3.Connection:
-    """Open ``usage.db`` with WAL + busy_timeout for multi-process safety."""
+    """Open ``usage.db`` owner-only with WAL + busy_timeout for multi-process safety."""
     path = db_path or DB_PATH
+    ensure_private_file(path)
     conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA synchronous = NORMAL")
+    # WAL sidecars inherit the creating process's umask; tighten them here
+    # so a non-unit run cannot leave a readable journal beside the database.
+    tighten_private_file(f"{path}-wal")
+    tighten_private_file(f"{path}-shm")
     return conn
 
 
@@ -1593,7 +1641,9 @@ def setup_logging(
             stream=sys.stderr,
         )
     else:
-        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        ensure_private_dir(os.path.dirname(os.path.abspath(log_path)))
+        # No-op for device targets such as ``--log-path /dev/stderr``.
+        ensure_private_file(log_path)
         logging.basicConfig(
             filename=log_path,
             level=getattr(logging, level),
@@ -1989,6 +2039,9 @@ def run_glib(session: PollSession) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Owner-only state regardless of the invoking shell's umask; the shipped
+    # unit sets UMask=0077, this keeps --dev runs identical.
+    os.umask(0o077)
     args = parse_args(argv)
     dev_dir = None
     if args.dev:
