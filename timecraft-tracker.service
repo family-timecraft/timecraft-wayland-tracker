@@ -14,6 +14,11 @@ Environment=TRACKER_HEARTBEAT_INTERVAL=0
 ExecStart=/usr/bin/python3 %h/.local/bin/wayland-usage-tracker.py
 Restart=always
 RestartSec=5
+# Owner-only state: databases and logs are created 0600, directories 0700.
+UMask=0077
+# A deliberate stop must know the bypasses (see docs/workflows.md); a crash
+# or kill -9 still restarts via Restart=always.
+RefuseManualStop=yes
 # Unprivileged hardening: no new privileges, private /tmp, read-only /
 # access to only what the collector needs (/proc for exe/PID liveness).
 NoNewPrivileges=true
