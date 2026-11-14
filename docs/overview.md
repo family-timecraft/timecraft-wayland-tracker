@@ -56,9 +56,30 @@ are logged at debug — the daemon never crashes on a transient bus error.
 ## Persistence
 
 `open_db()` sets `journal_mode=WAL`, `busy_timeout=5000`,
-`synchronous=NORMAL`. Every Usage Session is written through the single
-prepared statement `INSERT_WINDOW_SESSION_SQL` via
-`insert_window_session()`; closes are `UPDATE ... SET end_time`
-guarded by `end_time IS NULL`, so sessions are immutable except for
-close/heartbeat. See [Configuration](configuration.md) and
-[Workflows](workflows.md).
+`synchronous=NORMAL`; `init_db()` owns the schema (`usage_log`,
+`focus_events`) and runs only in local mode.
+
+Storage goes through one seam — `storage.py` (OQ-1) — with two
+implementations behind the collector's write and bookkeeping-read
+methods:
+
+- **`SqliteStore`** (local mode): the Python SQL, exactly as before,
+  delegated to this module's own functions.
+- **`IpcStore`** (managed mode): each operation marshals into a
+  whitelisted `activity.*` request over the daemon's Unix socket
+  (`TRACKER_SOCKET_PATH`), executed against the user's store by the
+  daemon — whitelisted operations, not SQL forwarding. The daemon owns
+  schema and directories here, so `init_db()` is skipped and the
+  tracker never writes under `$HOME`.
+
+The mode probe is the socket answering `ping`: responsive → IPC,
+otherwise local. A failed IPC operation raises `StoreUnavailable` —
+the same propagation a SQLite error has, leaving restart-versus-
+continue policy to the caller. Both stores return identical
+Python-native values (the equivalence `tests/test_storage.py` pins),
+so the collector's logic runs on either.
+
+Session lifecycle is bookkeeping only: "insert/heartbeat/close
+session" are legacy names over the instance ops above, and attention
+is derived by readers — writers only append to `focus_events`. See
+[Configuration](configuration.md) and [Workflows](workflows.md).

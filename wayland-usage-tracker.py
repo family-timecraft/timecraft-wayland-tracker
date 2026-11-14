@@ -39,6 +39,16 @@ import tempfile
 import threading
 import time
 
+# ``storage.py`` sits beside this file; spec-loaded contexts (tests, the
+# D-Bus mock runner) may not have this directory on ``sys.path``, and
+# every context must resolve the *same* canonical module — a test that
+# patches ``storage`` must reach the collector's writes.
+_STORAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _STORAGE_DIR not in sys.path:
+    sys.path.insert(0, _STORAGE_DIR)
+
+from storage import IpcStore, SOCKET_PATH, SqliteStore, is_ipc
+
 try:
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
@@ -1222,6 +1232,37 @@ def close_all_sessions(conn, active_sessions: dict, reason: str, now: int | None
         del active_sessions[key]
 
 
+class _TrackerApi:
+    """The tracker's own functions, resolved in *this* module's globals at
+    call time.
+
+    Two loader realities force the indirection: spec-loaded contexts may
+    never register ``sys.modules[__name__]`` (the RSS test's subprocess
+    loads the file as ``'t'``), and a test file may re-load the tracker
+    under the conftest's name — so the api must belong to the module
+    copy whose ``SessionCollector`` is running, and a test patching that
+    copy must reach the writes.
+    """
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+_API = _TrackerApi()
+
+
+def _store_for(conn_or_store):
+    """Normalise the seam's input: a store passes through; a raw
+    connection becomes the local store bound to this module copy's
+    functions, so test patches on that copy keep reaching the writes."""
+    if isinstance(conn_or_store, (SqliteStore, IpcStore)):
+        return conn_or_store
+    return SqliteStore(conn_or_store, api=_API)
+
+
 class SessionCollector:
     """Focus + instance collector: one focus entry per monitor stream.
 
@@ -1236,8 +1277,11 @@ class SessionCollector:
     ``now // 1000``.
     """
 
-    def __init__(self, conn: sqlite3.Connection, username: str | None = None) -> None:
-        self.conn = conn
+    def __init__(self, conn_or_store, username: str | None = None) -> None:
+        self.store = _store_for(conn_or_store)
+        # Local-mode alias: legacy helpers and tests reach for the raw
+        # connection; IPC mode has none — the daemon owns the file.
+        self.conn = getattr(self.store, "conn", None)
         self.username = username or CURRENT_USER
         self.active_focus: dict[str, dict] = {}
         self.screen_locked = False
@@ -1264,12 +1308,8 @@ class SessionCollector:
     def _stream_is_open(self, key: str) -> bool:
         if key in self._open:
             return self._open[key]
-        row = self.conn.execute(
-            "SELECT kind FROM focus_events WHERE monitor_key = ?"
-            " ORDER BY focus_time DESC, id DESC LIMIT 1",
-            (key,),
-        ).fetchone()
-        is_open = row is not None and row[0] == KIND_FOCUS
+        tip = self.store.stream_tip(key)
+        is_open = tip is not None and tip[0] == KIND_FOCUS
         self._open[key] = is_open
         return is_open
 
@@ -1278,15 +1318,15 @@ class SessionCollector:
 
     def _append_marker(self, key: str, kind: str, ts: int,
                        monitor_id=None, monitor_connector=None) -> None:
-        append_focus_event(
-            self.conn, None, None, monitor_id, monitor_connector,
+        self.store.append_focus_event(
+            None, None, monitor_id, monitor_connector,
             key, kind, ts,
         )
         self._mark_open(key, False)
 
     def _append_global(self, kind: str, ts: int) -> None:
-        append_focus_event(
-            self.conn, None, None, None, None, GLOBAL_MONITOR_KEY, kind, ts,
+        self.store.append_focus_event(
+            None, None, None, None, GLOBAL_MONITOR_KEY, kind, ts,
         )
 
     def _close_stream(self, key: str, kind: str, ts: int) -> None:
@@ -1333,15 +1373,15 @@ class SessionCollector:
             key = monitor_key(monitor_id, monitor_connector)
             if not proc_start_time and pid:
                 proc_start_time = get_proc_start_time(pid)
-            inst = ensure_instance(
-                self.conn, app_id, app_name, pid, executable_path,
+            inst = self.store.ensure_instance(
+                app_id, app_name, pid, executable_path,
                 sandbox_type, proc_start_time, ts // 1000, self.username,
             )
             # ensure_instance already stamped start_time on insert; only nudge
             # last_seen at most once per TOUCH_INTERVAL (heartbeat does the
             # rest), so a steady-state repoll costs a SELECT, not a write.
             if TOUCH_INTERVAL <= 0 or ts - self._last_touch >= TOUCH_INTERVAL * 1000:
-                touch_instance(self.conn, inst["instance_id"], ts // 1000)
+                self.store.touch_instance(inst["instance_id"], ts // 1000)
                 self._last_touch = ts
             current = self.active_focus.get(key)
             if (
@@ -1359,8 +1399,8 @@ class SessionCollector:
                     app_id, app_name, key,
                 )
                 return  # same window repoll: no new event
-            append_focus_event(
-                self.conn, inst["instance_id"], app_name, monitor_id,
+            self.store.append_focus_event(
+                inst["instance_id"], app_name, monitor_id,
                 monitor_connector, key, KIND_FOCUS, ts, window_id,
             )
             self.focus_rows += 1
@@ -1452,14 +1492,11 @@ class SessionCollector:
     def reap_dead_pids(self, focused_key: str | None = None, now: int | None = None) -> None:
         """Close open instances whose process identity no longer verifies."""
         ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
-        rows = self.conn.execute(
-            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
-            " WHERE is_closed = 0"
-        ).fetchall()
+        rows = self.store.open_instances()
         for instance_id, pid, exe, start in rows:
             if is_pid_alive(pid, exe, int(start or 0)):
                 continue
-            close_instance(self.conn, int(instance_id), ts, "pid-dead")
+            self.store.close_instance(int(instance_id), ts, "pid-dead")
             for key, cur in list(self.active_focus.items()):
                 if cur.get("instance_id") == instance_id and key != focused_key:
                     self.active_focus.pop(key, None)
@@ -1468,15 +1505,12 @@ class SessionCollector:
     def reap_dead_instances(self, now: int | None = None) -> int:
         """Close all unverifiable open instances; return closed count."""
         ts = (int(now) if now is not None else now_ms()) // 1000  # usage_log: s
-        rows = self.conn.execute(
-            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
-            " WHERE is_closed = 0"
-        ).fetchall()
+        rows = self.store.open_instances()
         closed = 0
         for instance_id, pid, exe, start in rows:
             if is_pid_alive(pid, exe, int(start or 0)):
                 continue
-            close_instance(self.conn, int(instance_id), ts, "pid-dead")
+            self.store.close_instance(int(instance_id), ts, "pid-dead")
             closed += 1
         return closed
 
@@ -1487,14 +1521,9 @@ class SessionCollector:
         seconds, hence the narrowing.
         """
         ts = int(now) // 1000
-        rows = self.conn.execute(
-            "SELECT id, pid, executable_path, proc_start_time FROM usage_log"
-            " WHERE is_closed = 0"
-        ).fetchall()
-        for instance_id, pid, exe, start in rows:
+        for instance_id, pid, exe, start in self.store.open_instances():
             if is_pid_alive(pid, exe, int(start or 0)):
-                self.conn.execute(TOUCH_INSTANCE_SQL, (ts, int(instance_id)))
-        self.conn.commit()
+                self.store.touch_instance(instance_id, ts)
 
     def recover_streams(self, now: int | None = None) -> int:
         """Append ``recovery`` markers for streams left open (no D-Bus).
@@ -1508,10 +1537,7 @@ class SessionCollector:
         """
         ts = int(now) if now is not None else now_ms()
         recovered = 0
-        for row in self.conn.execute(
-            "SELECT monitor_key FROM focus_events GROUP BY monitor_key"
-        ).fetchall():
-            key = row[0]
+        for key in self.store.monitor_keys():
             if key != GLOBAL_MONITOR_KEY and self._stream_is_open(key):
                 mon_id, mon_conn = self._stream_monitors.get(key, (None, None))
                 self._append_marker(key, KIND_RECOVERY, ts, mon_id, mon_conn)
@@ -1554,19 +1580,14 @@ class SessionCollector:
             if not pid:
                 continue
             start = get_proc_start_time(pid) or 0
-            exists = self.conn.execute(
-                "SELECT id FROM usage_log"
-                " WHERE pid = ? AND proc_start_time = ?"
-                " AND (is_closed = 0 OR proc_start_time = 0)",
-                (pid, start),
-            ).fetchone()
+            exists = self.store.instance_find(pid, start)
             if exists is not None:
                 continue
             app_name = str(item.get("title", "") or "")
             exe = get_executable_path(pid)
             sandbox = determine_sandbox_type(exe, item.get("sandboxed_app_id"))
-            ensure_instance(
-                self.conn, app_id, app_name, pid, exe, sandbox,
+            self.store.ensure_instance(
+                app_id, app_name, pid, exe, sandbox,
                 start, ts // 1000, self.username,
             )
             instances += 1
@@ -1732,13 +1753,13 @@ class PollSession:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn_or_store,
         collector: SessionCollector,
         poll_interval: float,
         heartbeat_interval: float,
         suspend_threshold: int,
     ) -> None:
-        self.conn = conn
+        self.store = _store_for(conn_or_store)
         self.collector = collector
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
@@ -1984,10 +2005,10 @@ class PollSession:
         ts = now_ms()
         for key in list(self.collector.active_focus.keys()):
             self.collector._close_stream(key, KIND_SHUTDOWN, ts)
-        append_focus_event(
-            self.conn, None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
+        self.store.append_focus_event(
+            None, None, None, None, GLOBAL_MONITOR_KEY, KIND_SHUTDOWN, ts,
         )
-        self.conn.close()
+        self.store.close()
         logger.info("Tracker stopped")
 
 
@@ -2064,11 +2085,18 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging(log_path, args.dev, args.log_level)
     logger.info("=== TimeCraft tracker starting (dev=%s, db=%s) ===", args.dev, db_path)
-    init_db(db_path)
-    conn = open_db(db_path)
-    collector = SessionCollector(conn)
+    if not args.dev and is_ipc():
+        # Managed mode: the daemon owns schema and directories, so the
+        # collector never touches its home (OQ-1 skips init_db here).
+        # --dev keeps its isolated temp DB: local by definition.
+        logger.info("IPC mode: storage goes through %s", SOCKET_PATH)
+        store = IpcStore()
+    else:
+        init_db(db_path)
+        store = SqliteStore(open_db(db_path), api=_API)
+    collector = SessionCollector(store)
     session = PollSession(
-        conn, collector, poll_interval, heartbeat_interval, suspend_threshold
+        store, collector, poll_interval, heartbeat_interval, suspend_threshold
     )
 
     for sig in (signal.SIGTERM, signal.SIGINT):
