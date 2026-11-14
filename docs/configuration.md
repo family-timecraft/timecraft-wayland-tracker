@@ -8,7 +8,7 @@ All `*_PATH` variables support `~` expansion.
 | --- | --- | --- |
 | `TRACKER_DB_PATH` | `~/.local/share/timecraft-tracker/usage.db` | raw `usage_log` database (local mode only; in IPC mode the daemon owns it) |
 | `TRACKER_SOCKET_PATH` | `/run/timecraft/timecraft.sock` | daemon socket the IPC mode (managed) sends its `activity.*` operations to |
-| `TRACKER_LOG_PATH` | `~/.local/share/timecraft-tracker/tracker.log` | log file (`--dev` logs to stderr) |
+| `TRACKER_LOG_PATH` | `~/.local/share/timecraft-tracker/tracker.log` | log file (`--dev` logs to stderr); empty value = stderr — the packaged unit sets it so journald captures the logs |
 | `TRACKER_POLL_INTERVAL` | `2` | poll-fallback cadence, seconds (fractions allowed: `0.5`) |
 | `TRACKER_HEARTBEAT_INTERVAL` | `0` (disabled) | periodic `last_seen` bump, seconds |
 | `TRACKER_SUSPEND_GAP_THRESHOLD` | `max(poll * 5, 30)` | wall-clock gap treated as suspend, seconds |
