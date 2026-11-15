@@ -19,6 +19,8 @@ All `*_PATH` variables support `~` expansion.
 | `TRACKER_LOCK_HINT_TTL` | `60` | how long a login1/ScreenSaver lock disagreement is believed before the hint is demoted as stale, seconds |
 | `TRACKER_SAMPLE_MIN_INTERVAL` | `0.05` | minimum gap between two signal-driven samples, seconds |
 | `TRACKER_TOUCH_INTERVAL` | `5` | minimum gap between `last_seen` writes from `observe()`, seconds (`0` = every poll) |
+| `TRACKER_REAP_INTERVAL` | `30` | dead-instance reap cadence, seconds — independent of the heartbeat |
+| `TRACKER_SNAPSHOT_INTERVAL` | `60` | background re-enumeration of never-focused windows, seconds (`0` disables) |
 | `TRACKER_STATS_LOG_INTERVAL` | `30` | cadence of the `Sampling:` DEBUG summary, seconds |
 | `TRACKER_OUTAGE_GRACE` | `5` | how long a silent extension keeps streams open before they are bounded, seconds |
 

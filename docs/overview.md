@@ -2,7 +2,7 @@
 
 Usage Capture daemon for TimeCraft. Terms below (Usage Session,
 Active Session, Monitor Key) follow the shared domain glossary of the
-reference prototype.
+TimeCraft product family.
 
 ## Topology
 
@@ -59,7 +59,7 @@ are logged at debug — the daemon never crashes on a transient bus error.
 `synchronous=NORMAL`; `init_db()` owns the schema (`usage_log`,
 `focus_events`) and runs only in local mode.
 
-Storage goes through one seam — `storage.py` (OQ-1) — with two
+Storage goes through one seam — `storage.py` — with two
 implementations behind the collector's write and bookkeeping-read
 methods:
 

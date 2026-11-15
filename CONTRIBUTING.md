@@ -36,6 +36,7 @@ In addition to the organization agreements:
   the persisted `usage_log` shape is the contract with the desktop
   application.
 - Architecture and configuration changes are reflected in `docs/` in the
-  same change (`docs/overview.md`, `docs/configuration.md`).
+  same change (`docs/overview.md`, `docs/configuration.md`,
+  `docs/integration.md`).
 - The behavioral domain logic is settled; changes to session lifecycle or
   persistence semantics need tests in `tests/` before they land.
