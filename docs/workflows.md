@@ -48,6 +48,19 @@ systemctl --user status timecraft-tracker
 systemctl --user restart timecraft-tracker
 ```
 
+A crash or `kill -9` restarts the collector within `RestartSec` (5 s); a
+deliberate `systemctl --user stop timecraft-tracker` does not — the unit
+sets `RefuseManualStop=yes`, so tracking stays down until it is started
+again. The escape hatch for a legitimate pause is:
+
+```bash
+systemctl --user stop --force timecraft-tracker
+```
+
+Knowing the bypass is equivalent: a `systemctl --user` drop-in under
+`~/.config/systemd/user/`, `systemctl --user mask timecraft-tracker`, or
+killing the user manager itself all defeat the refusal.
+
 ## Style
 
 Python stdlib only (`dbus` system package excepted). Type hints on

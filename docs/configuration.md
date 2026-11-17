@@ -6,8 +6,9 @@ All `*_PATH` variables support `~` expansion.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TRACKER_DB_PATH` | `~/.local/share/timecraft-tracker/usage.db` | raw `usage_log` database |
-| `TRACKER_LOG_PATH` | `~/.local/share/timecraft-tracker/tracker.log` | log file (`--dev` logs to stderr) |
+| `TRACKER_DB_PATH` | `~/.local/share/timecraft-tracker/usage.db` | raw `usage_log` database (local mode only; in IPC mode the daemon owns it) |
+| `TRACKER_SOCKET_PATH` | `/run/timecraft/timecraft.sock` | daemon socket the IPC mode (managed) sends its `activity.*` operations to |
+| `TRACKER_LOG_PATH` | `~/.local/share/timecraft-tracker/tracker.log` | log file (`--dev` logs to stderr); empty value = stderr — the packaged unit sets it so journald captures the logs |
 | `TRACKER_POLL_INTERVAL` | `2` | poll-fallback cadence, seconds (fractions allowed: `0.5`) |
 | `TRACKER_HEARTBEAT_INTERVAL` | `0` (disabled) | periodic `last_seen` bump, seconds |
 | `TRACKER_SUSPEND_GAP_THRESHOLD` | `max(poll * 5, 30)` | wall-clock gap treated as suspend, seconds |
@@ -18,6 +19,8 @@ All `*_PATH` variables support `~` expansion.
 | `TRACKER_LOCK_HINT_TTL` | `60` | how long a login1/ScreenSaver lock disagreement is believed before the hint is demoted as stale, seconds |
 | `TRACKER_SAMPLE_MIN_INTERVAL` | `0.05` | minimum gap between two signal-driven samples, seconds |
 | `TRACKER_TOUCH_INTERVAL` | `5` | minimum gap between `last_seen` writes from `observe()`, seconds (`0` = every poll) |
+| `TRACKER_REAP_INTERVAL` | `30` | dead-instance reap cadence, seconds — independent of the heartbeat |
+| `TRACKER_SNAPSHOT_INTERVAL` | `60` | background re-enumeration of never-focused windows, seconds (`0` disables) |
 | `TRACKER_STATS_LOG_INTERVAL` | `30` | cadence of the `Sampling:` DEBUG summary, seconds |
 | `TRACKER_OUTAGE_GRACE` | `5` | how long a silent extension keeps streams open before they are bounded, seconds |
 
@@ -37,6 +40,21 @@ All `*_PATH` variables support `~` expansion.
 Set `--log-level` independently from the database path; for example,
 `./wayland-usage-tracker.py --log-level DEBUG` enables debug logs while
 continuing to use the configured `TRACKER_DB_PATH`.
+
+## State file permissions
+
+The usage database, its WAL sidecars, and `tracker.log` are created
+owner-only (`0600` files, `0700` directories), and existing regular files
+are tightened to `0600` on every start — the collector's history must not
+be readable by other local accounts. Creation modes are explicit, so the
+behaviour is identical under any invoking shell's umask; `main()` also
+sets `umask 0077` to match the shipped unit's `UMask=0077`. Symlinks and
+device nodes are never created, tightened, or followed, which keeps
+`--log-path /dev/stderr` working unchanged.
+
+The packaged service additionally sets `RefuseManualStop=yes`, so a plain
+`systemctl --user stop timecraft-tracker` is refused — see
+[`workflows.md`](workflows.md) for the deliberate-stop escape hatch.
 
 ## Focus capture
 
