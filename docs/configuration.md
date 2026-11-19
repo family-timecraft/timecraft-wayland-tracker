@@ -103,8 +103,16 @@ float wall-clock deltas. The desktop reader half of this contract lives in
 
 | Budget | Value | How it holds |
 | --- | --- | --- |
-| RSS | `< 30 MB` | stdlib + dbus only, one SQLite connection, per-monitor dicts, GLib imported lazily only when the GLib driver runs; enforced by `test_rss_under_30mb_after_stress` (VmHWM probe) |
-| CPU | `< 0.5%` | event-wait loop, zero busy-waiting; signals wake early, poll is the ceiling |
+| RSS | `< 30 MB` | stdlib + dbus only, one SQLite connection, per-monitor dicts, GLib imported lazily only when the GLib driver runs; enforced by `test_rss_under_30mb_after_stress` (VmHWM probe) and by the stress phase of `tools/resource-budget.py` |
+| CPU | `< 0.5%` | event-wait loop, zero busy-waiting; signals wake early, poll is the ceiling; enforced by `test_nfr1_resource_budget` (mean `utime+stime` over a stable-mode window) |
+
+`tools/resource-budget.py` runs both budgets headlessly in one go — see
+[Workflows](workflows.md). It also reports, but never asserts, the peak
+footprint of the full `main()` loop: that run includes the PyGObject/GLib
+runtime (`load_glib()` costs ≈ 11 MB of shared libraries and typelibs which a
+poll-only run never pays), while NFR-1's gate is the stress probe above. On
+current hardware the stress path peaks around 22 MB and the full loop around
+34 MB; treat the second figure as a trend indicator, not as the NFR verdict.
 
 ## Service overrides
 

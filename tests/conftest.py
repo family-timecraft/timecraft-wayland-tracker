@@ -1,11 +1,20 @@
 """Shared pytest fixtures: temp DB + headless mock D-Bus (no GNOME needed)."""
 
 import importlib.util
-import json
 import os
 import sys
 
 import pytest
+
+# The fake D-Bus doubles live in their own pytest-free module so dev tools
+# (tools/resource-budget.py) can reuse them in a clean interpreter; see the
+# module docstring there for the scripted-state contract.
+from tests.fake_dbus import (
+    FakeBus,
+    FakeDbusModule,
+    default_state,
+    focus_payload,
+)
 
 
 def _load_tracker():
@@ -45,60 +54,6 @@ def collector(conn, tracker_module):
     return tracker_module.SessionCollector(conn, username="tester")
 
 
-class FakeProxy:
-    """Minimal stand-in for the extension, ScreenSaver and login1 objects."""
-
-    def __init__(self, state):
-        self._state = state
-
-    def Get(self, *args, **kwargs):
-        # No args    -> extension FocusedWindow.Get() -> JSON string
-        # (iface, m) -> org.freedesktop.DBus.Properties.Get: "LockedHint" is
-        #               the login1 lock vote, "ActiveSession" the seat path.
-        if args:
-            member = str(args[-1])
-            if member == "ActiveSession":
-                return ("9", self._state["login1_path"])
-            return self._state.get("locked_hint", False)
-        return json.dumps(self._state["focused"])
-
-    def GetVisibleWindows(self):  # extension -> JSON list string
-        return json.dumps(self._state["visible"])
-
-    def GetAllWindows(self):  # extension -> JSON list string (all open windows)
-        pending = self._state.get("all")
-        return json.dumps(pending if pending is not None else self._state["visible"])
-
-    def GetActive(self):  # ScreenSaver.GetActive() -> bool
-        return self._state["locked"]
-
-    def GetSessionByPID(self, *args, **kwargs):  # login1 -> session object path
-        return self._state["login1_path"]
-
-    def ListSessions(self, *args, **kwargs):  # a(susso): id, uid, name, seat, path
-        return [
-            ("9", os.getuid(), "tester", "seat0", self._state["login1_path"])
-        ]
-
-
-class FakeBus:
-    def __init__(self, state):
-        self._state = state
-        self.receivers = []
-
-    def get_object(self, *args, **kwargs):
-        return FakeProxy(self._state)
-
-    def add_signal_receiver(self, *args, **kwargs):
-        self.receivers.append((args, kwargs))
-
-
-class FakeDbusModule:
-    @staticmethod
-    def Interface(proxy, *args, **kwargs):
-        return proxy
-
-
 @pytest.fixture(autouse=True)
 def reset_lock_probe_state(tracker_module):
     """Module-level login1/hint state must never leak between tests."""
@@ -120,14 +75,7 @@ def mock_bus(monkeypatch, tracker_module):
         mock_bus["locked_hint"] = True/False       # login1 LockedHint
         mock_bus["login1_path"] = "/org/..."       # resolved session path
     """
-    state = {
-        "focused": {"focused": False},
-        "visible": [],
-        "all": None,
-        "locked": False,
-        "locked_hint": False,
-        "login1_path": "/org/freedesktop/login1/session/9",
-    }
+    state = default_state()
     fake_bus = FakeBus(state)
     monkeypatch.setattr(tracker_module, "_session_bus", lambda: fake_bus)
     monkeypatch.setattr(tracker_module, "_system_bus", lambda: fake_bus)
@@ -136,17 +84,3 @@ def mock_bus(monkeypatch, tracker_module):
     )
     return state
 
-
-def focus_payload(app_id="app.A", title="Title A", pid=100,
-                   monitor_index=0, monitor_connector="HDMI-1",
-                   window_id=0):
-    return {
-        "focused": True,
-        "app_id": app_id,
-        "title": title,
-        "pid": pid,
-        "window_id": window_id,
-        "sandboxed_app_id": None,
-        "monitor_index": monitor_index,
-        "monitor_connector": monitor_connector,
-    }

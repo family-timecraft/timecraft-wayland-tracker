@@ -13,6 +13,12 @@ no `~/.local/bin` copy, no `systemd` unit.
   last `--events` deltas are repainted in place (no scrolling); when piped/
   redirected it falls back to plain append output.
 * `dbus-mock-runner.py` — existing headless seeder (no GNOME needed).
+* `resource-budget.py` — NFR-1 resource-budget demonstrator: the
+  2000-observation collector stress with the peak `VmHWM` asserted against
+  30 MB, then the real `main()` loop on a scripted fake desktop with mean
+  CPU asserted against 0.5 %. Also reports the informational full-loop peak
+  (it includes the GLib runtime). Exit status 0/1/2 = pass/breach/run
+  error; `--json` for monitoring agents.
 
 ## Quick start
 
@@ -38,6 +44,10 @@ python3 tools/db-tail.py --db-path /tmp/timecraft-dev/usage.db \
   --limit 20 --interval 1.0
 python3 tools/db-tail.py --db-path /tmp/timecraft-dev/usage.db \
   --limit 50 --once
+
+# NFR-1 resource budgets (headless, no GNOME): stress peak RSS + CPU
+python3 tools/resource-budget.py
+python3 tools/resource-budget.py --json --window 60   # CI/agent evidence
 ```
 
 `Ctrl-C` stops tail and tracker together; the tracker closes open
@@ -126,6 +136,11 @@ means confirming that list plus watching the `NULL -> ts` transitions.
 `db-tail.py`: `--db-path` (falls back to `TRACKER_DB_PATH`, then
 `~/.local/share/timecraft-tracker/usage.db`), `--limit`, `--interval`,
 `--events`, `--once`.
+
+`resource-budget.py`: `--warmup` (5 s), `--window` (30 s of CPU
+measurement), `--stress-count` (2000), `--max-rss-mb` (30),
+`--max-cpu-percent` (0.5), `--sample-interval` (1 s), `--poll-interval`
+(tracker default), `--json`, `--keep` (retain the child log + stress DB).
 
 ## Safety
 
