@@ -5,6 +5,7 @@
 ```bash
 python3 -m py_compile wayland-usage-tracker.py   # syntax gate
 python3 -m pytest tests/ -q                      # headless, no GNOME needed
+python3 tools/resource-budget.py                 # NFR-1: peak RSS + CPU budgets
 python3 tools/dbus-mock-runner.py --mode scripted  # synthetic scenario
 python3 tools/dbus-mock-runner.py --mode rapid --count 500  # zero dropped
 python3 tools/dbus-mock-runner.py --mode fuzz --count 500 --seed 0  # lock/idle
@@ -15,8 +16,11 @@ same-monitor switch, 500-event rapid-switch stress (zero dropped),
 multi-monitor accumulator, lock/unlock, sleep/resume, suspend-gap,
 PID-liveness reaping, heartbeat, signal-vs-poll semantics, 4-reader +
 writer multi-process WAL stress (zero `database is locked`), RSS probe,
-`--dev` arg parsing. D-Bus boundary (`wait_for`, `is_screen_locked`,
-`get_current_active_window`, `get_visible_windows`,
+NFR-1 resource budgets — stress peak RSS `< 30 MB` plus stable-mode mean
+CPU `< 0.5%` (`test_resource_budget.py` drives
+`tools/resource-budget.py`, which also prints the informational full-loop
+peak), `--dev` arg parsing. D-Bus boundary (`wait_for`,
+`is_screen_locked`, `get_current_active_window`, `get_visible_windows`,
 `recover_visible_sessions`, `subscribe_focus_changed`) via
 `tests/conftest.py:mock_bus` (scripted JSON, no session bus).
 
