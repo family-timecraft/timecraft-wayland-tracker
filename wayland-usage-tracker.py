@@ -352,6 +352,17 @@ def init_db(db_path: str | None = None) -> None:
             "CREATE INDEX IF NOT EXISTS idx_focus_log"
             " ON focus_events(usage_log_id, focus_time)"
         )
+        # Partial day-range index: the desktop/daemon analytics scans filter
+        # `kind='focus' AND monitor_key != 'global'` over a focus_time range,
+        # which idx_focus_stream's leading `monitor_key !=` cannot serve —
+        # each such query full-scanned focus_events (seconds on a long-lived
+        # store). Matches src-tauri/sql/usage_log_ddl.sql; IF NOT EXISTS
+        # upgrades databases created before it on the next start.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_focus_day"
+            " ON focus_events(focus_time, id)"
+            " WHERE kind = 'focus' AND monitor_key != 'global'"
+        )
         conn.commit()
     finally:
         conn.close()
