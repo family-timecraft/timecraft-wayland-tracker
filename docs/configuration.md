@@ -17,6 +17,7 @@ All `*_PATH` variables support `~` expansion.
 | `TRACKER_LOCK_TTL` | `1` | freshness of a ScreenSaver probe, seconds |
 | `TRACKER_LOCK_PROBE_TTL` | `60` | backoff before re-probing a lock source that errored (ScreenSaver or login1), seconds |
 | `TRACKER_LOCK_HINT_TTL` | `60` | how long a login1/ScreenSaver lock disagreement is believed before the hint is demoted as stale, seconds |
+| `TRACKER_LOCK_SIM` | *(unset = off)* | path to a JSON file with `{"locked": bool, "locked_hint": bool}`; when set, the lock probe takes both votes from that file instead of the buses — lets a test lock and unlock a running daemon without a desktop session (corroboration and caching behave as in a live run; a malformed file falls back to the buses) |
 | `TRACKER_SAMPLE_MIN_INTERVAL` | `0.05` | minimum gap between two signal-driven samples, seconds |
 | `TRACKER_TOUCH_INTERVAL` | `5` | minimum gap between `last_seen` writes from `observe()`, seconds (`0` = every poll) |
 | `TRACKER_REAP_INTERVAL` | `30` | dead-instance reap cadence, seconds — independent of the heartbeat |
