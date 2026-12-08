@@ -138,6 +138,13 @@ LOCK_PROBE_TTL = get_env_float("TRACKER_LOCK_PROBE_TTL", 60.0, minimum=0.0)
 # the lock we want to catch; one lasting this long is a stale hint left by a
 # shell that died mid-lock, and believing it would freeze focus accounting.
 HINT_DISAGREE_TTL = get_env_float("TRACKER_LOCK_HINT_TTL", 60.0, minimum=0.0)
+# Optional lock-state simulation for tests: a JSON file holding
+# {"locked": bool, "locked_hint": bool}. When set, probe_screen_lock takes
+# its ScreenSaver vote and its login1 vote from that file instead of the
+# buses, so a running daemon can be locked and unlocked without any desktop
+# session — corroboration, the disagreement TTL and the cache below all run
+# unchanged on top of the simulated votes.
+LOCK_SIM_PATH = os.environ.get("TRACKER_LOCK_SIM", "")
 # last_seen freshness: the heartbeat is the authority, observe() only nudges
 # it — one write per interval instead of one per poll iteration.
 TOUCH_INTERVAL = get_env_float("TRACKER_TOUCH_INTERVAL", 5.0, minimum=0.0)
@@ -769,6 +776,27 @@ def _hint_vote(active: bool | None, hint: bool | None) -> bool:
     return False
 
 
+def _lock_sim_votes() -> tuple[bool, bool] | None:
+    """``(GetActive, LockedHint)`` votes from the ``TRACKER_LOCK_SIM`` file.
+
+    Returns ``None`` when simulation is off or the file is unreadable or
+    malformed: a broken simulation degrades to the real probes instead of
+    freezing lock state, and the debug log says why. The two votes stay
+    separate on purpose — the hint can lead GetActive (see
+    :func:`_hint_vote`), so a simulation must be able to express that
+    transition too.
+    """
+    if not LOCK_SIM_PATH:
+        return None
+    try:
+        with open(LOCK_SIM_PATH, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return bool(data["locked"]), bool(data["locked_hint"])
+    except Exception as exc:  # unreadable, not JSON, key missing
+        logger.debug("lock simulation unreadable (%s): %s", LOCK_SIM_PATH, exc)
+        return None
+
+
 def probe_screen_lock(
     preferred: str | None = None, skip: "set[str] | None" = None  # type: ignore[valid-type]
 ) -> tuple[bool, str | None, list[str]]:
@@ -783,8 +811,14 @@ def probe_screen_lock(
     Otherwise the login1 ``LockedHint`` property gets an independent vote
     (see :func:`_hint_vote`): its ``True`` promotes an unregistered lock,
     its ``False`` merely fails to corroborate and changes nothing.
+
+    With ``TRACKER_LOCK_SIM`` set, both votes come from that file instead
+    of the buses (see :func:`_lock_sim_votes`); everything after the votes
+    — the merge, the sentinels, the error bookkeeping — is shared with the
+    live path.
     """
-    if dbus is None:
+    sim_votes = _lock_sim_votes()
+    if sim_votes is None and dbus is None:
         return False, None, []
     services = LOCK_SERVICES
     if preferred:
@@ -794,22 +828,30 @@ def probe_screen_lock(
     failed: list[str] = []
     active: bool | None = None
     answering: str | None = None
-    for service, path, iface_name in services:
-        if skip and service in skip:
-            logger.debug(
-                "is_screen_locked: service=%s skipped (recent failure)", service
-            )
-            continue
-        try:
-            bus = _session_bus()
-            proxy = bus.get_object(service, path)
-            active = bool(_iface_call(dbus.Interface(proxy, iface_name).GetActive))
-            answering = service
-            logger.debug("is_screen_locked: service=%s GetActive()=%s", service, active)
-            break
-        except Exception as e:
-            logger.debug("is_screen_locked: service=%s unavailable: %s", service, e)
-            failed.append(service)
+    if sim_votes is not None:
+        # The simulated ScreenSaver answers under its real name, so the
+        # cache's sticky service preference means the same thing in a
+        # simulated run as in a live one.
+        active = sim_votes[0]
+        answering = LOCK_SERVICES[0][0]
+        logger.debug("is_screen_locked: simulation GetActive()=%s", active)
+    else:
+        for service, path, iface_name in services:
+            if skip and service in skip:
+                logger.debug(
+                    "is_screen_locked: service=%s skipped (recent failure)", service
+                )
+                continue
+            try:
+                bus = _session_bus()
+                proxy = bus.get_object(service, path)
+                active = bool(_iface_call(dbus.Interface(proxy, iface_name).GetActive))
+                answering = service
+                logger.debug("is_screen_locked: service=%s GetActive()=%s", service, active)
+                break
+            except Exception as e:
+                logger.debug("is_screen_locked: service=%s unavailable: %s", service, e)
+                failed.append(service)
 
     if active:
         _reset_hint_disagreement()  # both sources agree on "locked"
@@ -818,7 +860,9 @@ def probe_screen_lock(
     hint: bool | None = None
     hint_ok = False
     hint_skipped = bool(skip and LOGIN1_SERVICE in skip)
-    if not hint_skipped:
+    if sim_votes is not None:
+        hint, hint_ok = sim_votes[1], True
+    elif not hint_skipped:
         hint, hint_ok = _locked_hint()
         if not hint_ok:
             # Unreadable here (no login session / system bus) is a real miss:
