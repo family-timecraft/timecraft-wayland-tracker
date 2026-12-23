@@ -1,4 +1,4 @@
-"""Storage seam tests (OQ-1): local behaviour, the IPC wire, the probe.
+"""Storage seam tests: local behaviour, the IPC wire, the probe.
 
 ``SqliteStore`` is exercised against a real temp database; ``IpcStore``
 against a fake daemon — a thread accepting newline-JSON frames — so the

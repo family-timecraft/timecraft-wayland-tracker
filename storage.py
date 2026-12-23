@@ -1,4 +1,4 @@
-"""Storage seam for the collector (OQ-1, option (a)).
+"""Storage seam for the collector.
 
 One interface, two implementations, chosen by the mode probe:
 

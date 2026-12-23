@@ -2142,7 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("=== TimeCraft tracker starting (dev=%s, db=%s) ===", args.dev, db_path)
     if not args.dev and is_ipc():
         # Managed mode: the daemon owns schema and directories, so the
-        # collector never touches its home (OQ-1 skips init_db here).
+        # collector never touches its home — init_db is skipped here.
         # --dev keeps its isolated temp DB: local by definition.
         logger.info("IPC mode: storage goes through %s", SOCKET_PATH)
         store = IpcStore()

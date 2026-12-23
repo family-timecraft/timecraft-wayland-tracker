@@ -8,7 +8,7 @@ TimeCraft product family.
 
 ```mermaid
 flowchart LR
-  EXT["extension<br/>Get / GetVisibleWindows"] -->|"D-Bus JSON"| TRK["tracker.py<br/>SessionCollector"]
+  EXT["extension<br/>Get / GetVisibleWindows / GetAllWindows"] -->|"D-Bus JSON"| TRK["tracker.py<br/>SessionCollector"]
   TRK -->|"insert_window_session()"| DB[("usage.db (WAL)")]
   LCK["ScreenSaver + login1"] -->|"lock / sleep signals"| TRK
 ```
@@ -48,6 +48,9 @@ one WARNING per episode and accounts an outage — never an invented lock
   `monitor_index`, `monitor_connector`) or `{focused: false}`.
 - `GetVisibleWindows()` → JSON list of the same shape (one per visible
   window, `focused` flag set) for unlock/resume recovery.
+- `GetAllWindows()` → JSON list of the same shape for every open window
+  (minimized, hidden, or on another workspace); the startup snapshot
+  prefers it and falls back to `GetVisibleWindows()`.
 - Signal `FocusChanged(json)` on focus or title change.
 
 All D-Bus failures degrade to sentinels (`None` / `[]` / unlocked) and
