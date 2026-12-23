@@ -1,4 +1,4 @@
-"""Cross-language parity (§15.1 a-i): one fixture, two implementations.
+"""Cross-language parity: one fixture, two implementations.
 
 The tracker's Python store and the daemon's Rust ops must produce the
 same database from the same calls — the containment for having the

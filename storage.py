@@ -10,7 +10,7 @@ One interface, two implementations, chosen by the mode probe:
 - :class:`IpcStore` — managed mode: every operation marshals into a
   whitelisted ``activity.*`` request over the daemon's Unix socket
   (newline-delimited JSON), executed against the peer uid's store.
-  Whitelisted ops, not SQL forwarding (§15.1 sub-decision a-i).
+  Whitelisted ops, not SQL forwarding — a parity invariant.
 
 Both implementations return the same Python-native values — tuples for
 the sweeps, dicts with the instance's own keys for ``ensure_instance``
